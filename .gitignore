@@ -1,0 +1,8 @@
+.env
+.evernode-lease.json
+.evernode-testnet-wallet.json
+.local-sashimono-contract/
+node_modules/
+evernode-cli/node_modules/
+contract/node_modules/
+*.log

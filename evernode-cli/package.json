@@ -1,0 +1,17 @@
+{
+  "name": "midnight-evernode-cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Evernode host discovery, deployment, control plane, and lease renewal CLI for Midnight RPC + Indexer",
+  "scripts": {
+    "discover": "node discover-hosts.mjs",
+    "deploy": "node deploy-evernode.mjs",
+    "renew": "node lease-renewer.mjs",
+    "control": "node control-cli.mjs"
+  },
+  "dependencies": {
+    "evernode-js-client": "^0.6.61",
+    "hotpocket-js-client": "^0.5.7"
+  }
+}

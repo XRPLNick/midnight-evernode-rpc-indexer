@@ -1,0 +1,10 @@
+{
+  "name": "midnight-evernode-control-contract",
+  "version": "0.1.0",
+  "private": true,
+  "description": "HotPocket control plane contract for Midnight RPC + Indexer on Evernode",
+  "main": "index.js",
+  "dependencies": {
+    "hotpocket-nodejs-contract": "^0.7.4"
+  }
+}
