@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import test from "node:test";
 const require = createRequire(import.meta.url);
-const { parseContractMessage, redactSecrets } = require("../contract/index.js");
+const { midnightControlContract, parseContractMessage, redactSecrets } = require("../contract/index.js");
 import {
   isRetryableStatus,
   parseOrigins,
@@ -252,4 +252,33 @@ test("HotPocket contract parses Buffer, Uint8Array, string, and double-encoded J
     redactSecrets("connecting to postgresql://admin:topsecret@db.internal:5432/cexplorer Authorization: Bearer abc.123"),
     "connecting to postgresql://admin:***@db.internal:5432/cexplorer Authorization: Bearer ***"
   );
+});
+
+test("midnightControlContract reads HotPocket [offset,size] inputs via ctx.users.read()", async () => {
+  const sent = [];
+  const prevOwner = process.env.OWNER_PUBKEY;
+  process.env.OWNER_PUBKEY = "ed1234";
+  try {
+    const payloads = [Buffer.from('{"cmd":"logs","service":"invalid-svc"}')];
+    const mockCtx = {
+      readonly: true,
+      users: {
+        list: () => [
+          {
+            publicKey: "ed1234",
+            inputs: [[0, payloads[0].length]],
+            send: async (obj) => sent.push(obj),
+          },
+        ],
+        read: async ([offset, size]) => payloads[0].subarray(offset, offset + size),
+      },
+    };
+    await midnightControlContract(mockCtx);
+  } finally {
+    if (prevOwner === undefined) delete process.env.OWNER_PUBKEY;
+    else process.env.OWNER_PUBKEY = prevOwner;
+  }
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].ok, false);
+  assert.equal(sent[0].error, "invalid_service");
 });

@@ -137,10 +137,11 @@ const midnightControlContract = async (ctx) => {
     const callerKey = String(user.publicKey || "").trim().toLowerCase();
     const isOwner = Boolean(ownerPubkey && callerKey === ownerPubkey);
 
-    for (const msg of user.inputs) {
+    for (const input of user.inputs) {
       let req;
       try {
-        req = parseContractMessage(msg);
+        const rawMsg = typeof ctx.users.read === "function" ? await ctx.users.read(input) : input;
+        req = parseContractMessage(rawMsg);
       } catch {
         await user.send({ ok: false, error: "invalid_json" });
         continue;
@@ -270,4 +271,4 @@ if (require.main === module) {
   hpc.init(midnightControlContract);
 }
 
-module.exports = { parseContractMessage, redactSecrets };
+module.exports = { midnightControlContract, parseContractMessage, redactSecrets };
