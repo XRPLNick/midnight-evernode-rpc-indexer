@@ -1,29 +1,37 @@
 # Midnight RPC + Indexer Node for Evernode
 
-An all-in-one, Evernode Sashimono-compatible Docker container and deployment toolkit that runs a **Midnight Archive RPC Node** (`midnight-node`), **Midnight Standalone SQLite Indexer** (`indexer-standalone`), **Nginx HTTP/WebSocket Gateway**, and **HotPocket Control Plane** inside an Evernode instance.
+A production-hardened, Evernode Sashimono-compatible Docker container, multi-host HA cluster toolkit, Cloudflare Edge Failover Worker, and autonomous lease renewer for running a **Midnight Archive RPC Node** (`midnight-node`) + **Midnight Standalone SQLite Indexer** (`indexer-standalone`) + **HotPocket Control Plane** on Evernode.
 
 ## Architecture
 
 ```
-Evernode Host (Sashimono rootless Docker)
- ├── user_port (TCP)       ──▶ HotPocket (`hpcore`) ──▶ Control Contract (`status` / `configure` / `restart`)
+Clients / Midnight Wallets / dApps
+   │
+   ├── (Optional HA Edge) Cloudflare Failover Worker (cloudflare-failover-worker/)
+   │        ├── /edge-health               ──▶ parallel multi-host health aggregator
+   │        └── HTTP/GraphQL/RPC/WSS       ──▶ ordered failover across N Evernode hosts
+   │
+   ▼
+Evernode Host(s) (Sashimono v1.0.1+ rootless Docker + evrPanel Let's Encrypt TLS)
+ ├── user_port (TCP)       ──▶ HotPocket (`hpcore`) ──▶ Control Contract (`status` | `logs` | `configure` | `restart` | `snapshot`)
  ├── peer_port (TCP + UDP) ──▶ HotPocket Mesh
- ├── gp_tcp_port_1 (TCP)   ──▶ Nginx Public Gateway
- │                              ├── /api/v4/graphql (+ /ws) ──▶ indexer-standalone (127.0.0.1:8088, SQLite)
- │                              ├── /api/v3/graphql (+ /ws) ──▶ indexer-standalone (alias)
+ ├── gp_tcp_port_1 (TCP)   ──▶ Hardened Nginx Gateway (per-IP rate & conn limits, gzip, security headers)
+ │                              ├── /api/v4/graphql (+ /ws) ──▶ indexer-standalone (127.0.0.1:48088, SQLite)
  │                              ├── /graphql (+ /ws)        ──▶ indexer-standalone (alias)
- │                              ├── /rpc                    ──▶ midnight-node (127.0.0.1:9944, Archive WS/HTTP)
+ │                              ├── /rpc (HTTP + WSS)       ──▶ local midnight-node (127.0.0.1:49944) OR external WSS RPC
+ │                              ├── /metrics                ──▶ Prometheus exporter (optional METRICS_TOKEN)
  │                              ├── /live, /ready           ──▶ indexer-standalone probes
- │                              └── /health, /status        ──▶ supervisor telemetry
+ │                              └── /health, /status        ──▶ supervisor telemetry (sync height, disk %, cgroup RAM)
  └── gp_tcp_port_2 (TCP)   ──▶ Direct JSON-RPC/WS (`GP_PORT2_MODE=rpc`) OR Midnight libp2p (`GP_PORT2_MODE=p2p`)
 
 Persistent instance storage (bind-mounted by Sashimono):
  /contract/midnight/
-   ├── node/       # midnight-node archive chain DB
-   ├── indexer/    # indexer.sqlite + ledger-db.sqlite
-   ├── secrets/    # mode-0600 secret files (APP__*_FILE, never in /proc/<pid>/environ)
+   ├── node/       # midnight-node archive chain DB (optional snapshot bootstrap)
+   ├── indexer/    # indexer.sqlite + ledger-db.sqlite (atomic Ledger 9+ pair)
+   ├── snapshots/  # online WAL-safe .tar.zst + .sha256 backups created via HotPocket `snapshot`
+   ├── secrets/    # mode-0600 secret files (never stored on-chain or in /proc/<pid>/environ)
    ├── control/    # owner-managed runtime config.json
-   ├── logs/       # per-service logs
+   ├── logs/       # per-service logs (auto-trimmed at 25 MiB to protect disk quotas)
    └── status.json # live JSON snapshot updated every 5s
 ```
 
@@ -31,64 +39,93 @@ Persistent instance storage (bind-mounted by Sashimono):
 - **Midnight Node:** `midnightntwrk/midnight-node:2.1.101` (matches `midnight-indexer`'s `NODE_VERSIONS`)
 - **Midnight Indexer:** `midnightntwrk/indexer-standalone:4.4.200-rc.1` (Rust single-binary + SQLite)
 - **Evernode Runtime:** `evernode/sashimono:hp.latest-ubt.20.04-njs.20` (`hpcore`, `hpfs`, `hpws`)
-- **Base OS:** `debian:trixie-slim` (provides glibc 2.41 + OpenSSL 3 for Midnight alongside isolated OpenSSL 1.1 / `libblake3` / `libfuse3` for HotPocket)
+- **Base OS:** `debian:trixie-slim` with `nginx`, `sqlite3`, `zstd`, `curl`, and isolated OpenSSL 1.1 for HotPocket.
 
-## Important Evernode & Midnight Requirements
+### Public GHCR Images (Built Automatically via GitHub Actions)
+- **Slim Indexer + RPC Gateway:** `ghcr.io/xrplnick/midnight-evernode-rpc-indexer:indexer-only` (runs cleanly on 2+ GB RAM Evernode hosts)
+- **All-in-One Archive Node + Indexer:** `ghcr.io/xrplnick/midnight-evernode-rpc-indexer:latest` (for 16–32+ GB RAM hosts)
+- Always target **Sashimono `v1.0.1+`** Evernode hosts (native `docker pull` supports `ghcr.io` directly) and prefer immutable commit-SHA tags (`:indexer-only-<sha>`) so hosts pull fresh updates without stale tag caching.
 
-1. **Host Hardware Specs:** Standard public Evernode slots default to `1 vCPU / 1 GB RAM / 2 GB disk`, which is too small for a live archive Midnight node. Use `evernode-cli/discover-hosts.mjs` to locate high-spec hosts, or configure your own Evernode host (`evernode config resources <ram_mb> <swap_mb> <disk_mb> 1`):
-   - **Indexer-only mode (`ENABLE_NODE=false`, external Midnight RPC):** ~2 GB RAM, 10+ GB disk
-   - **Self-contained Devnet (`MIDNIGHT_NETWORK=dev`):** ~4 GB RAM, 10+ GB disk
-   - **Preprod / Preview Archive + Indexer:** 16+ GB RAM, 40+ GB NVMe, 4+ vCPU
-   - **Mainnet Archive + Indexer:** 32+ GB RAM, 320+ GB high-IOPS NVMe (60k+ IOPS), 4+ vCPU
-2. **`cardano-db-sync` for Live Networks:** When `ENABLE_NODE=true` on `preprod`, `preview`, or `mainnet`, `midnight-node` requires a synced `cardano-db-sync` PostgreSQL connection (`DB_SYNC_POSTGRES_CONNECTION_STRING`). Only `MIDNIGHT_NETWORK=dev` (or `ENABLE_NODE=false` indexer-only mode) runs without `cardano-db-sync`.
-3. **Secrets Stay Off-Chain:** `deploy-evernode.mjs` keeps Xahau `acquireLease` memos minimal and secret-free, then delivers `gp_tcp_port_1`, `gp_tcp_port_2`, `db_sync_url`, `blockfrost_id`, and `rpc_api_key` directly over the owner-authenticated HotPocket WebSocket.
-4. **Lease Auto-Renewal:** Evernode wipes `/contract` if a lease expires. Keep `lease-renewer.mjs --daemon` running (or scheduled via cron/systemd) for persistent nodes.
+## Production Features
+
+1. **Per-IP Rate Limiting & Connection Caps:** Nginx enforces `RATE_LIMIT_RPS` (default `30r/s`, burst `60`), `MAX_CONNS_PER_IP` (default `40`), JSON `429` responses, gzip compression, and security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`). Tune live via HotPocket without redeploying.
+2. **Prometheus `/metrics` + Disk/RAM Telemetry:** Exposes `midnight_evernode_up`, `midnight_indexer_height`, `midnight_indexer_ready`, `midnight_disk_used_bytes`, `midnight_disk_quota_bytes`, `midnight_memory_used_bytes`, and `midnight_process_restarts_total`. Protect with `--metrics-token` if desired.
+3. **Zero-SSH Remote Operations (HotPocket Control Plane):**
+   - `node evernode-cli/control-cli.mjs status` — live sync height, disk/RAM usage, and process states
+   - `node evernode-cli/control-cli.mjs logs --service midnight-indexer --lines 50` — owner-authenticated, secret-redacted log tailing
+   - `node evernode-cli/control-cli.mjs snapshot` — triggers a WAL-safe online SQLite backup (`indexer.sqlite` + `ledger-db.sqlite` atomically)
+   - `node evernode-cli/control-cli.mjs configure --rate-limit-rps 60 --rpc-api-key "..."` — hot-reloads Nginx/services in ~5s
+4. **Atomic Snapshot Fast-Sync (`INDEXER_SNAPSHOT_URL`):** Eliminates multi-hour cold syncs when migrating or scaling replicas. Per Midnight Ledger 9+, both `indexer.sqlite` and `ledger-db.sqlite` are backed up and restored atomically with optional SHA-256 verification.
+5. **Multi-Host HA Cluster + Cloudflare Edge Failover:** Deploy 2+ replicas across distinct Evernode hosts (`deploy-cluster.mjs`) behind the streaming `cloudflare-failover-worker/` for automatic HTTP + WebSocket failover.
+6. **Autonomous `systemd --user` Lease Auto-Renewer:** Keeps single instances or full HA clusters continuously renewed before Evernode lease expiry (`scripts/install-renewer-service.sh`).
 
 ## Quick Start
 
-### 1. Build the Evernode Container Image
+### 1. Test Locally (Sashimono Emulator)
 ```bash
-./scripts/build-image.sh --tag <your-dockerhub-user>/midnight-evernode-rpc-indexer:latest
-```
-*(Works with both `docker` and `podman`. Add `--push` once ready to publish to Docker Hub / GHCR for Evernode hosts to pull.)*
-
-### 2. Test Locally (Sashimono Emulator)
-Run the exact Sashimono bind-mount & port-mapping setup locally against a self-contained Midnight devnet:
-```bash
+./scripts/build-image.sh --tag midnight-evernode-rpc-indexer:latest
 ./scripts/run-local-sashimono.sh --network dev --detach
 ./scripts/smoke-test.sh 127.0.0.1 18088 19944
 ```
 
-### 3. Discover Qualifying Evernode Hosts
+### 2. Discover Sashimono v1.0.1+ Evernode Hosts
 ```bash
 cd evernode-cli && npm install
-node discover-hosts.mjs --network mainnet --profile preprod
-# Or inspect the largest public hosts available:
-node discover-hosts.mjs --network mainnet --all --limit 20
+node discover-hosts.mjs --network mainnet --profile indexer-only --min-rep 200
 ```
 
-### 4. Deploy to Evernode
+### 3. Deploy a Single Production Node (Native HTTPS via evrPanel)
 ```bash
-export EV_TENANT_ADDRESS="rYourTenantAddress"
-export EV_TENANT_SECRET="sYourTenantSecret"
-export DB_SYNC_POSTGRES_CONNECTION_STRING="postgresql://..."  # required for preprod/preview/mainnet with local node
-
 node evernode-cli/deploy-evernode.mjs \
-  --host rTargetHostAddress \
-  --image yourdockerhubuser/midnight-evernode-rpc-indexer:latest \
-  --network preprod \
+  --wallet-file ./.evernode-mainnet-tenant.json \
+  --host rL4XSvxfcLRtTCEVQAk4Gbs24Lr3mrmuuP \
+  --image ghcr.io/xrplnick/midnight-evernode-rpc-indexer:indexer-only \
+  --subdomain midnight \
+  --network preview \
+  --enable-node false \
+  --upstream-node-url wss://rpc.preview.midnight.network \
   --moments 12
 ```
 
-### 5. Monitor, Reconfigure & Auto-Renew Lease
+### 4. Deploy a Multi-Host HA Cluster + Cloudflare Failover Edge
 ```bash
-# Live Midnight node + indexer telemetry via HotPocket read request
-node evernode-cli/control-cli.mjs status
+# Preview hosts & check XAH reserve (0.2 XAH per active lease) + EVR cost first:
+node evernode-cli/deploy-cluster.mjs --replicas 2 --dry-run
 
-# Hot-update configuration or secrets without recreating the Evernode instance
-node evernode-cli/control-cli.mjs configure --rpc-api-key "my-secret-token"
-node evernode-cli/control-cli.mjs restart --target indexer
+# Deploy 2 independent Evernode replicas across distinct hosts/IPs:
+node evernode-cli/deploy-cluster.mjs \
+  --image ghcr.io/xrplnick/midnight-evernode-rpc-indexer:indexer-only \
+  --replicas 2 \
+  --network preview \
+  --subdomain-prefix midnight-ha \
+  --moments 12
 
-# Auto-renew lease before expiry
-node evernode-cli/lease-renewer.mjs --daemon --moments 12 --threshold-moments 3
+# Deploy the Cloudflare Edge Failover Worker in front of both replicas:
+cd cloudflare-failover-worker && npm install && npx wrangler deploy
 ```
+
+### 5. Install Autonomous Lease Auto-Renewer (`systemd --user`)
+```bash
+# Automatically renews .evernode-lease.json (or pass --cluster-file .evernode-cluster.json):
+./scripts/install-renewer-service.sh --moments 12 --threshold-moments 3
+journalctl --user -u midnight-evernode-renewer.service -f
+```
+
+### 6. Snapshot Export & Fast-Sync Bootstrap
+```bash
+# Export an atomic Ledger 9+ snapshot locally:
+./scripts/export-snapshot.sh /path/to/midnight/indexer ./snapshots
+
+# Or trigger an online backup inside a running Evernode container:
+node evernode-cli/control-cli.mjs snapshot
+
+# Deploy a new replica bootstrapped from a hosted .tar.zst snapshot:
+node evernode-cli/deploy-evernode.mjs ... \
+  --snapshot-url https://cdn.example.com/midnight-indexer-snapshot.tar.zst \
+  --snapshot-sha256 <sha256-hex>
+```
+
+## Notes on Midnight Network & Future 3.0 Upgrades
+- **Midnight Preview:** Currently live at `wss://rpc.preview.midnight.network` (`2.1.101`), matched by `indexer-standalone:4.4.200-rc.1`.
+- **Midnight Preprod / Mainnet:** When running a local archive `midnight-node` (`ENABLE_NODE=true`), supply a synced `cardano-db-sync` PostgreSQL connection via `DB_SYNC_POSTGRES_CONNECTION_STRING` (or push it off-chain via `control-cli.mjs configure --db-sync-url ...`). For Blockfrost-hosted Preprod RPC, pass `--upstream-node-url "wss://rpc.midnight-preprod.blockfrost.io/?project_id=<ID>"`.
+- **Upgrading to Midnight Node 3.x / Indexer 5.x:** Update `MIDNIGHT_NODE_TAG` and `MIDNIGHT_INDEXER_TAG` in `Dockerfile` (ensuring `NODE_VERSIONS` compatibility), push to `main` so GitHub Actions builds a fresh commit-SHA tag, and deploy the new tag onto your Evernode host(s).

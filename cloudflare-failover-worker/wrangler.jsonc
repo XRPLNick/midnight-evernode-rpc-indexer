@@ -1,0 +1,28 @@
+{
+  // Cloudflare Workers edge reverse-proxy & multi-host HA failover gateway
+  // for Midnight RPC + Indexer instances running on Evernode.
+  "name": "midnight-evernode-edge-failover",
+  "main": "src/index.mjs",
+  "compatibility_date": "2026-12-14",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "vars": {
+    // Comma-separated ordered list of Evernode Midnight origins (primary first, standbys next).
+    // Update with the UPSTREAM_ORIGINS printed by `evernode-cli/deploy-cluster.mjs`.
+    "UPSTREAM_ORIGINS": "https://midnight.runonevernode.cloud",
+    "HEALTH_PATH": "/health",
+    "UPSTREAM_TIMEOUT_MS": "12000"
+  }
+  // Optional edge auth secret (NEVER put secrets in vars!):
+  //   npx wrangler secret put EDGE_API_KEY
+}

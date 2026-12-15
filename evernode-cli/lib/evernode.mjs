@@ -2,66 +2,53 @@ import fs from "node:fs";
 import path from "node:path";
 import evernode from "evernode-js-client";
 import HotPocket from "hotpocket-js-client";
+export {
+  PROFILE_SPECS,
+  applyEvrPanelSubdomain,
+  compareSemver,
+  computePerInstanceSpecs,
+  derivePublicSubdomainHost,
+  extractSubdomainFromImage,
+  parseArgs,
+} from "./helpers.mjs";
 
 export const DEFAULT_LEASE_FILE = path.resolve(process.cwd(), ".evernode-lease.json");
+export const DEFAULT_CLUSTER_FILE = path.resolve(process.cwd(), ".evernode-cluster.json");
+export const DEFAULT_WALLET_FILE = path.resolve(process.cwd(), ".evernode-mainnet-tenant.json");
 
-export const PROFILE_SPECS = {
-  "indexer-only": {
-    label: "Indexer-only (points to external Midnight RPC node)",
-    minRamMb: 2048,
-    minDiskMb: 10240,
-    minCpuCores: 2,
-  },
-  dev: {
-    label: "Self-contained Midnight Devnet (Node + Indexer)",
-    minRamMb: 4096,
-    minDiskMb: 10240,
-    minCpuCores: 2,
-  },
-  preprod: {
-    label: "Midnight Preprod / Preview Archive RPC + Indexer",
-    minRamMb: 16384,
-    minDiskMb: 40960,
-    minCpuCores: 4,
-  },
-  preview: {
-    label: "Midnight Preview Archive RPC + Indexer",
-    minRamMb: 16384,
-    minDiskMb: 40960,
-    minCpuCores: 4,
-  },
-  mainnet: {
-    label: "Midnight Mainnet Archive RPC + Indexer (dedicated high-spec host)",
-    minRamMb: 32768,
-    minDiskMb: 327680,
-    minCpuCores: 4,
-  },
-};
+export function loadWalletCredentials({ args = {}, allowMissingSecret = false } = {}) {
+  let address = String(args["tenant-address"] || process.env.EV_TENANT_ADDRESS || "").trim();
+  let secret = String(args["tenant-secret"] || process.env.EV_TENANT_SECRET || "").trim();
+  let walletFileUsed = "";
 
-export function parseArgs(argv) {
-  const args = {};
-  const positional = [];
-  for (let i = 0; i < argv.length; i++) {
-    const token = argv[i];
-    if (token.startsWith("--")) {
-      const eq = token.indexOf("=");
-      if (eq !== -1) {
-        args[token.slice(2, eq)] = token.slice(eq + 1);
-      } else {
-        const key = token.slice(2);
-        const next = argv[i + 1];
-        if (!next || next.startsWith("--")) {
-          args[key] = true;
-        } else {
-          args[key] = next;
-          i++;
-        }
+  const candidateFiles = [];
+  if (args["wallet-file"]) {
+    candidateFiles.push(path.resolve(String(args["wallet-file"])));
+  } else if (process.env.EV_WALLET_FILE) {
+    candidateFiles.push(path.resolve(process.env.EV_WALLET_FILE));
+  } else {
+    candidateFiles.push(DEFAULT_WALLET_FILE);
+  }
+
+  if (!address || !secret) {
+    for (const file of candidateFiles) {
+      if (fs.existsSync(file)) {
+        const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+        address = address || String(parsed.address || "").trim();
+        secret = secret || String(parsed.secret || "").trim();
+        walletFileUsed = file;
+        break;
       }
-    } else {
-      positional.push(token);
     }
   }
-  return { args, positional };
+
+  if (!address || (!allowMissingSecret && !secret)) {
+    throw new Error(
+      "Missing Evernode tenant credentials. Set EV_TENANT_ADDRESS/EV_TENANT_SECRET or pass --wallet-file <path>."
+    );
+  }
+
+  return { address, secret, walletFileUsed };
 }
 
 export async function initEvernodeNetwork(network = "mainnet", customRippledServer = null) {
@@ -74,26 +61,6 @@ export async function initEvernodeNetwork(network = "mainnet", customRippledServ
   evernode.Defaults.set({ xrplApi });
   await xrplApi.connect();
   return { evernode, xrplApi };
-}
-
-export function computePerInstanceSpecs(host) {
-  const maxInstances = Math.max(1, Number(host.maxInstances || 1));
-  const activeInstances = Number(host.activeInstances || 0);
-  const availableSlots = Math.max(0, maxInstances - activeInstances);
-  const totalRamMb = Number(host.ramMb || 0);
-  const totalDiskMb = Number(host.diskMb || 0);
-  const totalCpuCount = Number(host.cpuCount || 0);
-
-  return {
-    maxInstances,
-    activeInstances,
-    availableSlots,
-    ramPerInstanceMb: Math.floor(totalRamMb / maxInstances),
-    diskPerInstanceMb: Math.floor(totalDiskMb / maxInstances),
-    cpuPerInstance: Number((totalCpuCount / maxInstances).toFixed(2)),
-    leaseAmountEvr: Number(host.leaseAmount || 0),
-    reputation: Number(host.hostReputation || 0),
-  };
 }
 
 export async function loadOrCreateHotPocketKeys(existingPrivateKeyHex = "") {
@@ -169,6 +136,17 @@ export function saveLeaseState(filePath, data) {
 export function loadLeaseState(filePath = DEFAULT_LEASE_FILE) {
   if (!fs.existsSync(filePath)) {
     throw new Error(`Lease state file not found: ${filePath}. Run deploy-evernode.mjs first or pass --lease-file.`);
+  }
+  return JSON.parse(fs.readFileSync(filePath, "utf8"));
+}
+
+export function saveClusterState(filePath, data) {
+  saveLeaseState(filePath, data);
+}
+
+export function loadClusterState(filePath = DEFAULT_CLUSTER_FILE) {
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`Cluster state file not found: ${filePath}. Run deploy-cluster.mjs first or pass --cluster-file.`);
   }
   return JSON.parse(fs.readFileSync(filePath, "utf8"));
 }

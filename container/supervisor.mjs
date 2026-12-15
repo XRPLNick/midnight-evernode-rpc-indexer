@@ -1,76 +1,57 @@
 #!/usr/bin/env node
 /**
- * Midnight RPC + Indexer Supervisor for Evernode (Sashimono)
+ * Production Midnight RPC + Indexer Supervisor for Evernode (Sashimono)
  *
  * Manages up to 4 co-located processes inside a single Evernode container:
  *   1. hpcore             — Evernode HotPocket control plane (when /contract/cfg/hp.cfg exists)
  *   2. midnight-node      — Substrate archive RPC node (optional; can point indexer to external node)
  *   3. indexer-standalone — Midnight Rust + SQLite GraphQL Indexer (v4.4.x)
- *   4. nginx              — Dynamic HTTP/WS gateway on Evernode's assigned GP TCP ports
+ *   4. nginx              — Hardened HTTP/WS gateway with rate limiting & Prometheus /metrics
  *
- * Configuration resolution priority (highest -> lowest):
- *   1. /contract/midnight/control/config.json  (written via HotPocket owner command or operator)
- *   2. /contract/cfg/hp.cfg -> contract.environment (set during Evernode acquire/initiate)
- *   3. Process environment variables (Docker/Podman `-e`)
- *   4. Safe defaults (`dev` / `preprod` ready)
- *
- * Secrets (APP__INFRA__SECRET, BLOCKFROST_ID, DB_SYNC_POSTGRES_CONNECTION_STRING) are absorbed
- * into mode-0600 files under /contract/midnight/secrets/ so indexer-standalone reads them via
- * APP__*_FILE without exposing them in /proc/<pid>/environ.
+ * Production features:
+ *   - Auto-detects Sashimono GP TCP ports from /contract/env.vars
+ *   - Atomic SQLite & Node snapshot bootstrap (`INDEXER_SNAPSHOT_URL` / `NODE_SNAPSHOT_URL`)
+ *     with optional SHA-256 verification and `.tar.zst` / `.tar.gz` support
+ *   - Live disk quota & cgroup memory telemetry + Prometheus `/metrics` exposition
+ *   - Automatic log truncation (>25 MiB) so logs never exhaust Evernode disk quotas
+ *   - WAL-safe online SQLite snapshot creation triggered via HotPocket `{ cmd: "snapshot" }`
  */
 
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { generateNginxConfig } from "./nginx-conf.mjs";
 
 const CONTRACT_DIR = process.argv[2] || process.env.CONTRACT_DIR || "/contract";
 const DATA_ROOT = path.join(CONTRACT_DIR, "midnight");
 const NODE_DATA_DIR = path.join(DATA_ROOT, "node");
 const INDEXER_DATA_DIR = path.join(DATA_ROOT, "indexer");
+const SNAPSHOTS_DIR = path.join(DATA_ROOT, "snapshots");
 const LOGS_DIR = path.join(DATA_ROOT, "logs");
 const CONTROL_DIR = path.join(DATA_ROOT, "control");
 const SECRETS_DIR = path.join(DATA_ROOT, "secrets");
 const CONFIG_FILE = path.join(CONTROL_DIR, "config.json");
 const PENDING_SECRETS_FILE = path.join(CONTROL_DIR, "pending-secrets.json");
 const RESTART_TRIGGER_FILE = path.join(CONTROL_DIR, "restart.trigger");
+const SNAPSHOT_TRIGGER_FILE = path.join(CONTROL_DIR, "snapshot.trigger");
 const STATUS_FILE = path.join(DATA_ROOT, "status.json");
 const NGINX_CONF_PATH = "/tmp/nginx/midnight.conf";
 const HP_CFG_PATH = path.join(CONTRACT_DIR, "cfg", "hp.cfg");
+const ENV_VARS_FILE = path.join(CONTRACT_DIR, "env.vars");
 
 const INTERNAL_STATUS_PORT = 48080;
 const INTERNAL_INDEXER_PORT = 48088;
 const INTERNAL_RPC_PORT = 49944;
-const ENV_VARS_FILE = path.join(CONTRACT_DIR, "env.vars");
+const MAX_LOG_BYTES = 25 * 1024 * 1024; // 25 MiB cap per log file
 
 const NETWORK_PRESETS = {
-  dev: {
-    cfgPreset: "dev",
-    indexerNetworkId: "undeployed",
-    needsDbSync: false,
-  },
-  undeployed: {
-    cfgPreset: "dev",
-    indexerNetworkId: "undeployed",
-    needsDbSync: false,
-  },
-  preview: {
-    cfgPreset: "preview",
-    indexerNetworkId: "preview",
-    needsDbSync: true,
-  },
-  preprod: {
-    cfgPreset: "preprod",
-    indexerNetworkId: "preprod",
-    needsDbSync: true,
-  },
-  mainnet: {
-    cfgPreset: "mainnet",
-    indexerNetworkId: "mainnet",
-    needsDbSync: true,
-  },
+  dev: { cfgPreset: "dev", indexerNetworkId: "undeployed", needsDbSync: false },
+  undeployed: { cfgPreset: "dev", indexerNetworkId: "undeployed", needsDbSync: false },
+  preview: { cfgPreset: "preview", indexerNetworkId: "preview", needsDbSync: true },
+  preprod: { cfgPreset: "preprod", indexerNetworkId: "preprod", needsDbSync: true },
+  mainnet: { cfgPreset: "mainnet", indexerNetworkId: "mainnet", needsDbSync: true },
 };
 
 export function parseBool(val, fallback) {
@@ -84,21 +65,13 @@ export function parseBool(val, fallback) {
 
 export function resolveNetworkPreset(rawNetwork) {
   const key = String(rawNetwork || "preprod").trim().toLowerCase();
-  return NETWORK_PRESETS[key] || {
-    cfgPreset: key,
-    indexerNetworkId: key,
-    needsDbSync: key !== "dev" && key !== "local" && key !== "undeployed",
-  };
-}
-
-function readJsonSafe(filePath) {
-  try {
-    if (!fs.existsSync(filePath)) return {};
-    return JSON.parse(fs.readFileSync(filePath, "utf8"));
-  } catch (err) {
-    log("warn", `Failed reading JSON ${filePath}: ${err.message}`);
-    return {};
-  }
+  return (
+    NETWORK_PRESETS[key] || {
+      cfgPreset: key,
+      indexerNetworkId: key,
+      needsDbSync: key !== "dev" && key !== "local" && key !== "undeployed",
+    }
+  );
 }
 
 export function parseEnvVarsFile(content) {
@@ -118,6 +91,60 @@ export function parseEnvVarsFile(content) {
   return out;
 }
 
+export function formatPrometheusMetrics(status) {
+  const lines = [
+    "# HELP midnight_evernode_up 1 when the Midnight Evernode gateway and configured services are healthy",
+    "# TYPE midnight_evernode_up gauge",
+    `midnight_evernode_up ${status.healthy ? 1 : 0}`,
+    "# HELP midnight_evernode_uptime_seconds Supervisor uptime in seconds",
+    "# TYPE midnight_evernode_uptime_seconds counter",
+    `midnight_evernode_uptime_seconds ${Number(status.uptimeSeconds || 0)}`,
+    "# HELP midnight_indexer_live 1 when midnight-indexer /live returns 200",
+    "# TYPE midnight_indexer_live gauge",
+    `midnight_indexer_live ${status.indexer?.live ? 1 : 0}`,
+    "# HELP midnight_indexer_ready 1 when midnight-indexer /ready reports caught up",
+    "# TYPE midnight_indexer_ready gauge",
+    `midnight_indexer_ready ${status.indexer?.ready ? 1 : 0}`,
+    "# HELP midnight_indexer_height Highest block height indexed into SQLite",
+    "# TYPE midnight_indexer_height gauge",
+    `midnight_indexer_height ${Number(status.indexer?.latestBlock?.height ?? 0)}`,
+    "# HELP midnight_node_reachable 1 when local midnight-node RPC responds",
+    "# TYPE midnight_node_reachable gauge",
+    `midnight_node_reachable ${status.node?.reachable ? 1 : 0}`,
+    "# HELP midnight_node_best_block Best block number reported by local midnight-node",
+    "# TYPE midnight_node_best_block gauge",
+    `midnight_node_best_block ${Number(status.node?.bestBlockNumber ?? 0)}`,
+    "# HELP midnight_node_peers Connected P2P peer count on local midnight-node",
+    "# TYPE midnight_node_peers gauge",
+    `midnight_node_peers ${Number(status.node?.peers ?? 0)}`,
+    "# HELP midnight_disk_used_bytes Disk space consumed under /contract/midnight in bytes",
+    "# TYPE midnight_disk_used_bytes gauge",
+    `midnight_disk_used_bytes ${Number(status.resources?.diskUsedBytes ?? 0)}`,
+    "# HELP midnight_disk_quota_bytes Evernode disk quota in bytes (0 if unknown)",
+    "# TYPE midnight_disk_quota_bytes gauge",
+    `midnight_disk_quota_bytes ${Number(status.resources?.diskQuotaBytes ?? 0)}`,
+    "# HELP midnight_memory_used_bytes Current container memory usage in bytes",
+    "# TYPE midnight_memory_used_bytes gauge",
+    `midnight_memory_used_bytes ${Number(status.resources?.memoryUsedBytes ?? 0)}`,
+    "# HELP midnight_process_restarts_total Managed process restart count",
+    "# TYPE midnight_process_restarts_total counter",
+  ];
+  for (const [procName, procInfo] of Object.entries(status.processes || {})) {
+    lines.push(`midnight_process_restarts_total{process="${procName}"} ${Number(procInfo?.restartCount ?? 0)}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function readJsonSafe(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return {};
+    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch (err) {
+    log("warn", `Failed reading JSON ${filePath}: ${err.message}`);
+    return {};
+  }
+}
+
 function readEnvVarsSafe(filePath) {
   try {
     if (!fs.existsSync(filePath)) return {};
@@ -128,7 +155,8 @@ function readEnvVarsSafe(filePath) {
 }
 
 export function mergeRuntimeConfig({ env = process.env, hpCfg = {}, controlCfg = {}, sashiVars = {} }) {
-  const hpEnv = (hpCfg?.contract && typeof hpCfg.contract.environment === "object" && hpCfg.contract.environment) || {};
+  const hpEnv =
+    (hpCfg?.contract && typeof hpCfg.contract.environment === "object" && hpCfg.contract.environment) || {};
   const pick = (controlKey, envKey, fallback) => {
     if (controlCfg[controlKey] !== undefined && controlCfg[controlKey] !== null && controlCfg[controlKey] !== "") {
       return controlCfg[controlKey];
@@ -175,13 +203,20 @@ export function mergeRuntimeConfig({ env = process.env, hpCfg = {}, controlCfg =
   ).trim();
   const corsOrigin = String(pick("cors_origin", "CORS_ORIGIN", "*")).trim();
   const rpcApiKey = String(pick("rpc_api_key", "RPC_API_KEY", "")).trim();
+  const metricsToken = String(pick("metrics_token", "METRICS_TOKEN", "")).trim();
+  const rateLimitRps = Number(pick("rate_limit_rps", "RATE_LIMIT_RPS", 30));
+  const rateLimitBurst = Number(pick("rate_limit_burst", "RATE_LIMIT_BURST", 60));
+  const maxConnsPerIp = Number(pick("max_conns_per_ip", "MAX_CONNS_PER_IP", 40));
+  const snapshotUrl = String(pick("snapshot_url", "INDEXER_SNAPSHOT_URL", "")).trim();
+  const snapshotSha256 = String(pick("snapshot_sha256", "INDEXER_SNAPSHOT_SHA256", "")).trim().toLowerCase();
+  const nodeSnapshotUrl = String(pick("node_snapshot_url", "NODE_SNAPSHOT_URL", "")).trim();
+  const nodeSnapshotSha256 = String(pick("node_snapshot_sha256", "NODE_SNAPSHOT_SHA256", "")).trim().toLowerCase();
   const extraNodeArgsRaw = pick("extra_node_args", "MIDNIGHT_EXTRA_NODE_ARGS", "");
   const extraNodeArgs = Array.isArray(extraNodeArgsRaw)
     ? extraNodeArgsRaw.map(String)
     : String(extraNodeArgsRaw).trim()
     ? String(extraNodeArgsRaw).trim().split(/\s+/)
     : [];
-
   const autoWireControlContract = parseBool(
     pick("auto_wire_control_contract", "AUTO_WIRE_CONTROL_CONTRACT", true),
     true
@@ -206,8 +241,15 @@ export function mergeRuntimeConfig({ env = process.env, hpCfg = {}, controlCfg =
     rustLog,
     corsOrigin,
     rpcApiKey,
+    metricsToken,
+    rateLimitRps,
+    rateLimitBurst,
+    maxConnsPerIp,
+    snapshotUrl,
+    snapshotSha256,
+    nodeSnapshotUrl,
+    nodeSnapshotSha256,
     extraNodeArgs,
-    // Secrets sourced from env / hp.cfg initially (also absorbed from control/pending-secrets.json)
     initialIndexerSecret: String(pick("indexer_secret", "APP__INFRA__SECRET", "")).trim(),
     initialBlockfrostId: String(pick("blockfrost_id", "APP__INFRA__SPO_NODE__BLOCKFROST_ID", "")).trim(),
     initialDbSyncUrl: String(pick("db_sync_url", "DB_SYNC_POSTGRES_CONNECTION_STRING", "")).trim(),
@@ -220,13 +262,23 @@ function log(level, msg) {
 }
 
 function ensureDirs() {
-  for (const dir of [DATA_ROOT, NODE_DATA_DIR, INDEXER_DATA_DIR, LOGS_DIR, CONTROL_DIR, SECRETS_DIR, "/tmp/nginx", "/var/run/indexer-standalone"]) {
+  for (const dir of [
+    DATA_ROOT,
+    NODE_DATA_DIR,
+    INDEXER_DATA_DIR,
+    SNAPSHOTS_DIR,
+    LOGS_DIR,
+    CONTROL_DIR,
+    SECRETS_DIR,
+    "/tmp/nginx",
+    "/var/run/indexer-standalone",
+  ]) {
     fs.mkdirSync(dir, { recursive: true });
   }
-  // Allow HotPocket contract user (10000:0) to read status and write control IPC files
   try {
     fs.chmodSync(DATA_ROOT, 0o775);
     fs.chmodSync(CONTROL_DIR, 0o775);
+    fs.chmodSync(LOGS_DIR, 0o775);
     fs.chmodSync(SECRETS_DIR, 0o700);
   } catch {
     // Non-fatal in restricted rootless environments
@@ -251,7 +303,6 @@ function writeSecretFile(name, value) {
 }
 
 function absorbSecrets(cfg) {
-  // Check if HotPocket control contract dropped pending secrets
   if (fs.existsSync(PENDING_SECRETS_FILE)) {
     const pending = readJsonSafe(PENDING_SECRETS_FILE);
     if (pending.indexer_secret && /^[0-9a-fA-F]{64}$/.test(String(pending.indexer_secret).trim())) {
@@ -266,6 +317,9 @@ function absorbSecrets(cfg) {
     if (pending.rpc_api_key !== undefined) {
       writeSecretFile("rpc_api_key", String(pending.rpc_api_key).trim());
     }
+    if (pending.metrics_token !== undefined) {
+      writeSecretFile("metrics_token", String(pending.metrics_token).trim());
+    }
     try {
       fs.unlinkSync(PENDING_SECRETS_FILE);
     } catch {
@@ -273,7 +327,6 @@ function absorbSecrets(cfg) {
     }
   }
 
-  // Ensure indexer_secret exists (32-byte hex required by indexer-standalone)
   let indexerSecret = readSecretFile("indexer_secret");
   if (!indexerSecret) {
     if (cfg.initialIndexerSecret && /^[0-9a-fA-F]{64}$/.test(cfg.initialIndexerSecret)) {
@@ -285,29 +338,165 @@ function absorbSecrets(cfg) {
     writeSecretFile("indexer_secret", indexerSecret);
   }
 
-  // Ensure blockfrost_id exists (non-empty string required by indexer-standalone)
   let blockfrostId = readSecretFile("blockfrost_id");
   if (!blockfrostId) {
     blockfrostId = cfg.initialBlockfrostId || "placeholder-spo-disabled";
     writeSecretFile("blockfrost_id", blockfrostId);
   }
 
-  // Optional db-sync PostgreSQL connection string for live Midnight networks
   let dbSyncUrl = readSecretFile("db_sync_url");
   if (!dbSyncUrl && cfg.initialDbSyncUrl) {
     dbSyncUrl = cfg.initialDbSyncUrl;
     writeSecretFile("db_sync_url", dbSyncUrl);
   }
 
-  const storedApiKey = readSecretFile("rpc_api_key");
-  const effectiveRpcApiKey = storedApiKey || cfg.rpcApiKey;
+  const effectiveRpcApiKey = readSecretFile("rpc_api_key") || cfg.rpcApiKey;
+  const effectiveMetricsToken = readSecretFile("metrics_token") || cfg.metricsToken;
 
   return {
     indexerSecretPath: path.join(SECRETS_DIR, "indexer_secret"),
     blockfrostIdPath: path.join(SECRETS_DIR, "blockfrost_id"),
     dbSyncUrl,
     effectiveRpcApiKey,
+    effectiveMetricsToken,
   };
+}
+
+function getDirBytes(dirPath) {
+  try {
+    if (!fs.existsSync(dirPath)) return 0;
+    const out = execFileSync("du", ["-sb", dirPath], { encoding: "utf8", timeout: 3000 });
+    return Number(out.split(/\s+/)[0]) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+function getCgroupMemory() {
+  try {
+    if (fs.existsSync("/sys/fs/cgroup/memory.current")) {
+      const used = Number(fs.readFileSync("/sys/fs/cgroup/memory.current", "utf8").trim()) || 0;
+      const maxRaw = fs.readFileSync("/sys/fs/cgroup/memory.max", "utf8").trim();
+      const limit = maxRaw === "max" ? 0 : Number(maxRaw) || 0;
+      return { memoryUsedBytes: used, memoryLimitBytes: limit };
+    }
+    if (fs.existsSync("/sys/fs/cgroup/memory/memory.usage_in_bytes")) {
+      const used = Number(fs.readFileSync("/sys/fs/cgroup/memory/memory.usage_in_bytes", "utf8").trim()) || 0;
+      const limit = Number(fs.readFileSync("/sys/fs/cgroup/memory/memory.limit_in_bytes", "utf8").trim()) || 0;
+      return { memoryUsedBytes: used, memoryLimitBytes: limit > 1e15 ? 0 : limit };
+    }
+  } catch {
+    // ignore
+  }
+  return { memoryUsedBytes: 0, memoryLimitBytes: 0 };
+}
+
+function trimOversizedLogs() {
+  try {
+    for (const file of fs.readdirSync(LOGS_DIR)) {
+      if (!file.endsWith(".log")) continue;
+      const full = path.join(LOGS_DIR, file);
+      const st = fs.statSync(full);
+      if (st.size > MAX_LOG_BYTES) {
+        // Keep last 512 KiB and truncate in place so open file descriptors keep writing cleanly
+        const keepBytes = 512 * 1024;
+        const fd = fs.openSync(full, "r+");
+        const buf = Buffer.alloc(keepBytes);
+        fs.readSync(fd, buf, 0, keepBytes, st.size - keepBytes);
+        fs.ftruncateSync(fd, 0);
+        fs.writeSync(fd, buf, 0, keepBytes, 0);
+        fs.closeSync(fd);
+        log("info", `Trimmed oversized log ${file} (${(st.size / 1e6).toFixed(1)} MB -> 0.5 MB)`);
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function bootstrapSnapshotIfNeeded({ label, url, expectedSha256, targetDir, sentinelFile, statusObj }) {
+  if (!url || fs.existsSync(sentinelFile)) return;
+  const archiveTmp = path.join("/tmp", `${label}-snapshot.archive`);
+  const extractTmp = path.join(targetDir, ".snapshot-extract");
+  statusObj[label] = { state: "downloading", url, startedAt: new Date().toISOString() };
+  log("info", `[snapshot:${label}] Bootstrapping from ${url}...`);
+
+  try {
+    execFileSync("curl", ["-fSL", "--retry", "3", "--max-time", "1800", "-o", archiveTmp, url], { stdio: "inherit" });
+
+    if (expectedSha256) {
+      statusObj[label].state = "verifying_sha256";
+      const actual = execFileSync("sha256sum", [archiveTmp], { encoding: "utf8" }).split(/\s+/)[0].toLowerCase();
+      if (actual !== expectedSha256) {
+        throw new Error(`SHA-256 mismatch: expected ${expectedSha256}, got ${actual}`);
+      }
+    }
+
+    statusObj[label].state = "extracting";
+    fs.rmSync(extractTmp, { recursive: true, force: true });
+    fs.mkdirSync(extractTmp, { recursive: true });
+
+    if (url.endsWith(".tar.zst") || url.endsWith(".tzst")) {
+      execFileSync("tar", ["--zstd", "-xf", archiveTmp, "-C", extractTmp], { stdio: "inherit" });
+    } else if (url.endsWith(".tar.gz") || url.endsWith(".tgz")) {
+      execFileSync("tar", ["-xzf", archiveTmp, "-C", extractTmp], { stdio: "inherit" });
+    } else if (url.endsWith(".tar")) {
+      execFileSync("tar", ["-xf", archiveTmp, "-C", extractTmp], { stdio: "inherit" });
+    } else {
+      throw new Error(`Unsupported snapshot archive format in URL: ${url} (use .tar.zst, .tar.gz, or .tar)`);
+    }
+
+    // Move extracted entries atomically into targetDir
+    for (const entry of fs.readdirSync(extractTmp)) {
+      const src = path.join(extractTmp, entry);
+      const dst = path.join(targetDir, entry);
+      fs.rmSync(dst, { recursive: true, force: true });
+      fs.renameSync(src, dst);
+    }
+
+    // For Midnight Indexer Ledger 9+, enforce that both indexer.sqlite and ledger-db.sqlite came together
+    if (label === "indexer") {
+      const idxDb = path.join(targetDir, "indexer.sqlite");
+      const ledDb = path.join(targetDir, "ledger-db.sqlite");
+      if (!fs.existsSync(idxDb) || !fs.existsSync(ledDb)) {
+        throw new Error("Indexer snapshot must contain BOTH indexer.sqlite and ledger-db.sqlite atomically.");
+      }
+    }
+
+    statusObj[label] = { state: "completed", url, completedAt: new Date().toISOString() };
+    log("info", `[snapshot:${label}] Snapshot restored successfully into ${targetDir}`);
+  } catch (err) {
+    statusObj[label] = { state: "failed", url, error: err.message, failedAt: new Date().toISOString() };
+    log("warn", `[snapshot:${label}] Bootstrap failed (falling back to normal sync): ${err.message}`);
+  } finally {
+    fs.rmSync(archiveTmp, { force: true });
+    fs.rmSync(extractTmp, { recursive: true, force: true });
+  }
+}
+
+function createOnlineIndexerSnapshot() {
+  const idxDb = path.join(INDEXER_DATA_DIR, "indexer.sqlite");
+  const ledDb = path.join(INDEXER_DATA_DIR, "ledger-db.sqlite");
+  if (!fs.existsSync(idxDb) || !fs.existsSync(ledDb)) {
+    throw new Error("Both indexer.sqlite and ledger-db.sqlite must exist before taking a snapshot.");
+  }
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const stageDir = path.join(SNAPSHOTS_DIR, `.stage-${stamp}`);
+  fs.mkdirSync(stageDir, { recursive: true });
+  try {
+    // WAL-safe online SQLite backup while indexer-standalone stays running
+    execFileSync("sqlite3", [idxDb, `.backup '${path.join(stageDir, "indexer.sqlite")}'`], { timeout: 120000 });
+    execFileSync("sqlite3", [ledDb, `.backup '${path.join(stageDir, "ledger-db.sqlite")}'`], { timeout: 120000 });
+    const outArchive = path.join(SNAPSHOTS_DIR, `midnight-indexer-snapshot-${stamp}.tar.zst`);
+    execFileSync("tar", ["--zstd", "-cf", outArchive, "-C", stageDir, "indexer.sqlite", "ledger-db.sqlite"], {
+      timeout: 300000,
+    });
+    const sha256 = execFileSync("sha256sum", [outArchive], { encoding: "utf8" }).split(/\s+/)[0];
+    fs.writeFileSync(`${outArchive}.sha256`, `${sha256}  ${path.basename(outArchive)}\n`);
+    return { archive: outArchive, sha256, bytes: fs.statSync(outArchive).size };
+  } finally {
+    fs.rmSync(stageDir, { recursive: true, force: true });
+  }
 }
 
 class ManagedProcess {
@@ -517,9 +706,12 @@ async function main() {
 
   let currentCfg = null;
   let currentSecrets = null;
+  let currentSashiVars = {};
   let lastConfigFingerprint = "";
   let shuttingDown = false;
   const bootTime = Date.now();
+  const snapshotStatus = {};
+  let lastLocalSnapshot = null;
 
   const loadConfig = () => {
     const hpCfg = readJsonSafe(HP_CFG_PATH);
@@ -527,16 +719,15 @@ async function main() {
     const sashiVars = readEnvVarsSafe(ENV_VARS_FILE);
     const cfg = mergeRuntimeConfig({ env: process.env, hpCfg, controlCfg, sashiVars });
     const secrets = absorbSecrets(cfg);
-    return { cfg, secrets, hpCfg };
+    return { cfg, secrets, hpCfg, sashiVars };
   };
 
-  let { cfg, secrets, hpCfg } = loadConfig();
+  let { cfg, secrets, hpCfg, sashiVars } = loadConfig();
   currentCfg = cfg;
   currentSecrets = secrets;
+  currentSashiVars = sashiVars;
 
-  // On fresh Evernode instances, Sashimono sets bin_path="bootstrap_contract" and bin_args="<owner_pubkey>".
-  // Wire our pre-bundled HotPocket control contract directly so deploy-evernode.mjs can push GP ports
-  // and off-chain secrets immediately over the owner-authenticated HotPocket WebSocket.
+  // Wire pre-bundled HotPocket control contract on fresh Evernode instances
   if (currentCfg.autoWireControlContract && fs.existsSync(HP_CFG_PATH)) {
     try {
       const liveHpCfg = readJsonSafe(HP_CFG_PATH);
@@ -558,16 +749,9 @@ async function main() {
   }
 
   const shouldRunHpcore = () => {
-    if (currentCfg.enableHpcoreMode === "false" || currentCfg.enableHpcoreMode === "0") {
-      return false;
-    }
-    if (!fs.existsSync(HP_CFG_PATH)) {
-      return false;
-    }
-    if (currentCfg.enableHpcoreMode === "true" || currentCfg.enableHpcoreMode === "1") {
-      return true;
-    }
-    // Auto mode: run hpcore if external hpfs is enabled (real Sashimono host) or /dev/fuse exists
+    if (currentCfg.enableHpcoreMode === "false" || currentCfg.enableHpcoreMode === "0") return false;
+    if (!fs.existsSync(HP_CFG_PATH)) return false;
+    if (currentCfg.enableHpcoreMode === "true" || currentCfg.enableHpcoreMode === "1") return true;
     const isExternalHpfs = Boolean(hpCfg?.hpfs?.external);
     return isExternalHpfs || fs.existsSync("/dev/fuse");
   };
@@ -596,9 +780,6 @@ async function main() {
       };
     }
 
-    // IMPORTANT: Passing CLI args to /midnight-node overrides the preset's `args` array
-    // (e.g. stripping `--dev` & archive flags from dev.toml). Configure base path, RPC port,
-    // bootnodes, and extra flags via Midnight's native env-var config system instead.
     const appendArgs = [];
     if (currentCfg.cfgPreset !== "dev") {
       appendArgs.push(
@@ -628,37 +809,18 @@ async function main() {
       SHOW_SECRETS: "false",
     };
 
-    if (appendArgs.length > 0) {
-      env.APPEND_ARGS = appendArgs.join(" ");
-    }
-    if (currentCfg.bootnodes.length > 0) {
-      env.BOOTNODES = currentCfg.bootnodes.join(" ");
-    }
+    if (appendArgs.length > 0) env.APPEND_ARGS = appendArgs.join(" ");
+    if (currentCfg.bootnodes.length > 0) env.BOOTNODES = currentCfg.bootnodes.join(" ");
+    if (currentCfg.cfgPreset !== "dev") env.VALIDATOR = "false";
+    if (currentSecrets.dbSyncUrl) env.DB_SYNC_POSTGRES_CONNECTION_STRING = currentSecrets.dbSyncUrl;
 
-    // On live networks (preview/preprod/mainnet), run strictly as a non-validator archive RPC node.
-    // On dev/local, leave VALIDATOR unset so `--dev` authors blocks for local indexing.
-    if (currentCfg.cfgPreset !== "dev") {
-      env.VALIDATOR = "false";
-    }
-
-    if (currentSecrets.dbSyncUrl) {
-      env.DB_SYNC_POSTGRES_CONNECTION_STRING = currentSecrets.dbSyncUrl;
-    }
-
-    return {
-      cmd: "/midnight-node",
-      args: [],
-      cwd: "/",
-      env,
-    };
+    return { cmd: "/midnight-node", args: [], cwd: "/", env };
   });
 
   const indexerProc = new ManagedProcess("midnight-indexer", () => {
     if (!currentCfg.enableIndexer) return null;
     if (currentCfg.enableNode && currentCfg.needsDbSync && !currentSecrets.dbSyncUrl) {
-      return {
-        skipReason: "Waiting for local midnight-node (missing DB_SYNC_POSTGRES_CONNECTION_STRING).",
-      };
+      return { skipReason: "Waiting for local midnight-node (missing DB_SYNC_POSTGRES_CONNECTION_STRING)." };
     }
 
     fs.mkdirSync("/var/run/indexer-standalone", { recursive: true });
@@ -679,12 +841,7 @@ async function main() {
       APP__INFRA__SPO_NODE__BLOCKFROST_ID_FILE: currentSecrets.blockfrostIdPath,
     };
 
-    return {
-      cmd: "/usr/local/bin/indexer-standalone",
-      args: [],
-      cwd: "/opt/indexer-standalone",
-      env,
-    };
+    return { cmd: "/usr/local/bin/indexer-standalone", args: [], cwd: "/opt/indexer-standalone", env };
   });
 
   const nginxProc = new ManagedProcess("nginx", () => {
@@ -698,7 +855,11 @@ async function main() {
       enableNode: currentCfg.enableNode,
       upstreamNodeUrl: currentCfg.upstreamNodeUrl,
       rpcApiKey: currentSecrets.effectiveRpcApiKey,
+      metricsToken: currentSecrets.effectiveMetricsToken,
       corsOrigin: currentCfg.corsOrigin,
+      rateLimitRps: currentCfg.rateLimitRps,
+      rateLimitBurst: currentCfg.rateLimitBurst,
+      maxConnsPerIp: currentCfg.maxConnsPerIp,
     });
     fs.writeFileSync(NGINX_CONF_PATH, nginxConf, "utf8");
     return {
@@ -720,6 +881,9 @@ async function main() {
       midnightIndexerTag: process.env.MIDNIGHT_INDEXER_TAG || "unknown",
     },
     config: {},
+    resources: {},
+    snapshots: snapshotStatus,
+    lastLocalSnapshot: null,
     processes: {},
     node: { reachable: false },
     indexer: { live: false, ready: false },
@@ -736,21 +900,54 @@ async function main() {
       gpTcpPort2: c.gpTcpPort2,
       gpPort2Mode: c.gpPort2Mode,
       upstreamNodeUrl: c.upstreamNodeUrl,
+      rateLimitRps: c.rateLimitRps,
+      maxConnsPerIp: c.maxConnsPerIp,
       authEnabled: Boolean(s.effectiveRpcApiKey),
+      metricsAuthEnabled: Boolean(s.effectiveMetricsToken || s.effectiveRpcApiKey),
       dbSyncConfigured: Boolean(s.dbSyncUrl),
+      customDomain: currentSashiVars.CUSTOM_DOMAIN_ADDRESS || null,
     };
   }
 
+  let tickCount = 0;
+
   async function refreshStatus() {
+    tickCount += 1;
     latestStatus.updatedAt = new Date().toISOString();
     latestStatus.uptimeSeconds = Math.floor((Date.now() - bootTime) / 1000);
     latestStatus.config = safeConfigSummary(currentCfg, currentSecrets);
+    latestStatus.lastLocalSnapshot = lastLocalSnapshot;
     latestStatus.processes = {
       hpcore: hpcoreProc.summary(),
       midnightNode: nodeProc.summary(),
       midnightIndexer: indexerProc.summary(),
       nginx: nginxProc.summary(),
     };
+
+    // Sample disk & memory usage every 6 ticks (~30s) or on initial boot
+    if (tickCount === 1 || tickCount % 6 === 0) {
+      trimOversizedLogs();
+      const nodeBytes = getDirBytes(NODE_DATA_DIR);
+      const indexerBytes = getDirBytes(INDEXER_DATA_DIR);
+      const totalBytes = getDirBytes(DATA_ROOT);
+      const quotaKb = Number(currentSashiVars.DISK_QUOTA_BYTES || 0);
+      // Sashimono's `DISK_QUOTA_BYTES` is actually KiB in setquota; convert if small
+      const diskQuotaBytes = quotaKb > 0 ? (quotaKb < 10_000_000_000 ? quotaKb * 1024 : quotaKb) : 0;
+      const diskUsedPct = diskQuotaBytes > 0 ? Number(((totalBytes / diskQuotaBytes) * 100).toFixed(1)) : null;
+      const mem = getCgroupMemory();
+      latestStatus.resources = {
+        nodeDiskMb: Number((nodeBytes / 1048576).toFixed(1)),
+        indexerDiskMb: Number((indexerBytes / 1048576).toFixed(1)),
+        totalDiskMb: Number((totalBytes / 1048576).toFixed(1)),
+        diskUsedBytes: totalBytes,
+        diskQuotaBytes,
+        diskUsedPct,
+        diskWarning: diskUsedPct !== null && diskUsedPct >= 80,
+        memoryUsedBytes: mem.memoryUsedBytes,
+        memoryUsedMb: Number((mem.memoryUsedBytes / 1048576).toFixed(1)),
+        memoryLimitMb: mem.memoryLimitBytes ? Number((mem.memoryLimitBytes / 1048576).toFixed(1)) : null,
+      };
+    }
 
     if (currentCfg.enableNode) {
       try {
@@ -811,8 +1008,13 @@ async function main() {
     }
   }
 
-  // Internal HTTP status server (proxied by Nginx at /health and /status)
   const statusServer = http.createServer((req, res) => {
+    if (req.url === "/metrics") {
+      res.setHeader("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+      res.statusCode = 200;
+      res.end(formatPrometheusMetrics(latestStatus));
+      return;
+    }
     res.setHeader("Content-Type", "application/json");
     if (req.url === "/health") {
       res.statusCode = latestStatus.healthy ? 200 : 503;
@@ -825,6 +1027,7 @@ async function main() {
           indexerReady: latestStatus.indexer.ready,
           bestBlockNumber: latestStatus.node.bestBlockNumber ?? null,
           indexedHeight: latestStatus.indexer.latestBlock?.height ?? null,
+          diskUsedPct: latestStatus.resources.diskUsedPct ?? null,
         })
       );
       return;
@@ -834,20 +1037,47 @@ async function main() {
   });
 
   await new Promise((resolve) => statusServer.listen(INTERNAL_STATUS_PORT, "127.0.0.1", resolve));
-  log("info", `Internal status server listening on 127.0.0.1:${INTERNAL_STATUS_PORT}`);
+  log("info", `Internal status & Prometheus server listening on 127.0.0.1:${INTERNAL_STATUS_PORT}`);
 
   const fingerprint = (c, s) =>
-    JSON.stringify({ ...safeConfigSummary(c, s), bootnodes: c.bootnodes, extraNodeArgs: c.extraNodeArgs, landlock: c.landlock });
+    JSON.stringify({
+      ...safeConfigSummary(c, s),
+      bootnodes: c.bootnodes,
+      extraNodeArgs: c.extraNodeArgs,
+      landlock: c.landlock,
+      rateLimitBurst: c.rateLimitBurst,
+    });
 
   lastConfigFingerprint = fingerprint(currentCfg, currentSecrets);
 
-  // Start services in dependency order
+  // Start HotPocket & Nginx immediately so control plane and /status are live even during snapshot download
   hpcoreProc.start();
-  nodeProc.start();
   nginxProc.start();
 
-  // Wait briefly for local midnight-node RPC socket (and block #1 on fresh dev chain)
-  // before starting indexer-standalone so spo-indexer sees block #1 on its first probe.
+  // Optional snapshot bootstrap before launching node / indexer
+  if (currentCfg.enableNode && currentCfg.nodeSnapshotUrl) {
+    await bootstrapSnapshotIfNeeded({
+      label: "node",
+      url: currentCfg.nodeSnapshotUrl,
+      expectedSha256: currentCfg.nodeSnapshotSha256,
+      targetDir: NODE_DATA_DIR,
+      sentinelFile: path.join(NODE_DATA_DIR, "chains"),
+      statusObj: snapshotStatus,
+    });
+  }
+  if (currentCfg.enableIndexer && currentCfg.snapshotUrl) {
+    await bootstrapSnapshotIfNeeded({
+      label: "indexer",
+      url: currentCfg.snapshotUrl,
+      expectedSha256: currentCfg.snapshotSha256,
+      targetDir: INDEXER_DATA_DIR,
+      sentinelFile: path.join(INDEXER_DATA_DIR, "indexer.sqlite"),
+      statusObj: snapshotStatus,
+    });
+  }
+
+  nodeProc.start();
+
   if (currentCfg.enableNode && currentCfg.enableIndexer && (!currentCfg.needsDbSync || currentSecrets.dbSyncUrl)) {
     log("info", "Waiting up to 60s for midnight-node RPC before starting indexer-standalone...");
     for (let i = 0; i < 60 && !shuttingDown; i++) {
@@ -859,22 +1089,35 @@ async function main() {
           break;
         }
       } catch {
-        // node still starting
+        // still warming up
       }
       await new Promise((r) => setTimeout(r, 1000));
     }
   }
-  if (!shuttingDown) {
-    indexerProc.start();
-  }
+  if (!shuttingDown) indexerProc.start();
 
   await refreshStatus();
 
-  // Periodic health probe + config/restart watcher (every 5s)
   const pollInterval = setInterval(async () => {
     if (shuttingDown) return;
     try {
-      // Handle explicit restart triggers from HotPocket control contract
+      // Handle online WAL-safe SQLite snapshot requests from HotPocket owner
+      if (fs.existsSync(SNAPSHOT_TRIGGER_FILE)) {
+        fs.unlinkSync(SNAPSHOT_TRIGGER_FILE);
+        log("info", "Creating WAL-safe online Midnight Indexer snapshot...");
+        try {
+          lastLocalSnapshot = {
+            ...createOnlineIndexerSnapshot(),
+            createdAt: new Date().toISOString(),
+          };
+          log("info", `Snapshot created: ${lastLocalSnapshot.archive} (${lastLocalSnapshot.bytes} bytes)`);
+        } catch (err) {
+          lastLocalSnapshot = { error: err.message, failedAt: new Date().toISOString() };
+          log("warn", `Snapshot creation failed: ${err.message}`);
+        }
+      }
+
+      // Handle explicit restart triggers
       if (fs.existsSync(RESTART_TRIGGER_FILE)) {
         const target = fs.readFileSync(RESTART_TRIGGER_FILE, "utf8").trim().toLowerCase() || "all";
         fs.unlinkSync(RESTART_TRIGGER_FILE);
@@ -893,8 +1136,9 @@ async function main() {
         }
       }
 
-      // Detect dynamic config updates (e.g. gp_tcp_port_1 / gp_tcp_port_2 pushed after Evernode acquire)
+      // Detect dynamic config or Sashimono env.vars updates
       const reloaded = loadConfig();
+      currentSashiVars = reloaded.sashiVars;
       const nextFp = fingerprint(reloaded.cfg, reloaded.secrets);
       if (nextFp !== lastConfigFingerprint) {
         log("info", "Detected runtime configuration update; applying changes...");
@@ -919,7 +1163,10 @@ async function main() {
           await nodeProc.stop("SIGINT", 20000);
           nodeProc.start();
           indexerProc.start();
-        } else if (prev.enableIndexer !== currentCfg.enableIndexer || prev.upstreamNodeUrl !== currentCfg.upstreamNodeUrl) {
+        } else if (
+          prev.enableIndexer !== currentCfg.enableIndexer ||
+          prev.upstreamNodeUrl !== currentCfg.upstreamNodeUrl
+        ) {
           await indexerProc.stop("SIGINT", 62000);
           indexerProc.start();
         }
@@ -936,7 +1183,6 @@ async function main() {
     shuttingDown = true;
     clearInterval(pollInterval);
     log("info", `Received ${sig}; shutting down services gracefully...`);
-    // Stop indexer first with full 60s grace period for SQLite flush (per midnight-indexer docs/operations.md)
     await nginxProc.stop("SIGTERM", 5000);
     await indexerProc.stop("SIGINT", 62000);
     try {
@@ -955,7 +1201,6 @@ async function main() {
   process.on("SIGTERM", () => shutdown("SIGTERM"));
 }
 
-// Only run main() when invoked as a script (allows unit testing exported helpers)
 if (import.meta.url === `file://${process.argv[1]}`) {
   main().catch((err) => {
     console.error("[supervisor] Fatal error:", err);

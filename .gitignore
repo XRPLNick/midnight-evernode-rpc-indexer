@@ -1,9 +1,14 @@
 .env
 .evernode-lease.json
+.evernode-lease-replica-*.json
+.evernode-cluster.json
 .evernode-testnet-wallet.json
+.evernode-mainnet-tenant.json
 .local-sashimono-contract/
+snapshots/
 node_modules/
 evernode-cli/node_modules/
 contract/node_modules/
+cloudflare-failover-worker/node_modules/
+cloudflare-failover-worker/.wrangler/
 *.log
-.evernode-mainnet-tenant.json

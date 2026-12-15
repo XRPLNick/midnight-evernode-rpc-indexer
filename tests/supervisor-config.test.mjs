@@ -1,7 +1,24 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import {
+  isRetryableStatus,
+  parseOrigins,
+  verifyEdgeApiKey,
+} from "../cloudflare-failover-worker/src/index.mjs";
 import { generateNginxConfig } from "../container/nginx-conf.mjs";
-import { mergeRuntimeConfig, parseBool, parseEnvVarsFile, resolveNetworkPreset } from "../container/supervisor.mjs";
+import {
+  formatPrometheusMetrics,
+  mergeRuntimeConfig,
+  parseBool,
+  parseEnvVarsFile,
+  resolveNetworkPreset,
+} from "../container/supervisor.mjs";
+import {
+  applyEvrPanelSubdomain,
+  compareSemver,
+  derivePublicSubdomainHost,
+  extractSubdomainFromImage,
+} from "../evernode-cli/lib/helpers.mjs";
 
 test("parseBool handles strings, booleans, and fallbacks", () => {
   assert.equal(parseBool("true", false), true);
@@ -41,12 +58,14 @@ test("mergeRuntimeConfig enforces precedence: controlCfg > hp.cfg > env > defaul
       MIDNIGHT_NETWORK: "dev",
       GP_TCP_PORT_1: "18088",
       GP_TCP_PORT_2: "19944",
+      RATE_LIMIT_RPS: "15",
     },
     hpCfg: {
       contract: {
         environment: {
           MIDNIGHT_NETWORK: "preview",
           GP_TCP_PORT_1: "36525",
+          INDEXER_SNAPSHOT_URL: "https://cdn.example.com/snap.tar.zst",
         },
       },
     },
@@ -55,6 +74,9 @@ test("mergeRuntimeConfig enforces precedence: controlCfg > hp.cfg > env > defaul
       gp_tcp_port_1: 36527,
       gp_tcp_port_2: 36528,
       gp_port2_mode: "p2p",
+      rate_limit_rps: 45,
+      rate_limit_burst: 90,
+      max_conns_per_ip: 60,
       bootnodes: "/dns/boot1/tcp/30333/ws/p2p/abc, /dns/boot2/tcp/30333/ws/p2p/def",
     },
   });
@@ -66,6 +88,10 @@ test("mergeRuntimeConfig enforces precedence: controlCfg > hp.cfg > env > defaul
   assert.equal(cfg.gpTcpPort1, 36527);
   assert.equal(cfg.gpTcpPort2, 36528);
   assert.equal(cfg.gpPort2Mode, "p2p");
+  assert.equal(cfg.rateLimitRps, 45);
+  assert.equal(cfg.rateLimitBurst, 90);
+  assert.equal(cfg.maxConnsPerIp, 60);
+  assert.equal(cfg.snapshotUrl, "https://cdn.example.com/snap.tar.zst");
   assert.deepEqual(cfg.bootnodes, ["/dns/boot1/tcp/30333/ws/p2p/abc", "/dns/boot2/tcp/30333/ws/p2p/def"]);
 });
 
@@ -82,20 +108,31 @@ test("mergeRuntimeConfig preserves external upstreamNodeUrl in indexer-only mode
   assert.equal(cfg.upstreamNodeUrl, "wss://rpc.preprod.example.com");
 });
 
-test("generateNginxConfig emits dual-port gateway in rpc mode and optional API-key guard", () => {
+test("generateNginxConfig emits dual-port gateway, rate/conn limits, security headers, and API-key/metrics auth", () => {
   const conf = generateNginxConfig({
     gpTcpPort1: 36525,
     gpTcpPort2: 36526,
     gpPort2Mode: "rpc",
     enableNode: true,
     rpcApiKey: "secret-key-123",
+    metricsToken: "prom-token-456",
+    rateLimitRps: 25,
+    rateLimitBurst: 50,
+    maxConnsPerIp: 35,
   });
 
   assert.match(conf, /listen 0\.0\.0\.0:36525;/);
   assert.match(conf, /listen 0\.0\.0\.0:36526;/);
+  assert.match(conf, /limit_req_zone \$binary_remote_addr zone=midnight_api:10m rate=25r\/s;/);
+  assert.match(conf, /limit_conn_zone \$binary_remote_addr zone=midnight_conn:10m;/);
+  assert.match(conf, /limit_req zone=midnight_api burst=50 nodelay;/);
+  assert.match(conf, /limit_conn midnight_conn 35;/);
+  assert.match(conf, /X-Content-Type-Options "nosniff" always;/);
   assert.match(conf, /proxy_pass http:\/\/midnight_indexer_api;/);
   assert.match(conf, /proxy_pass http:\/\/midnight_node_rpc;/);
+  assert.match(conf, /proxy_pass http:\/\/supervisor_status\/metrics;/);
   assert.match(conf, /\$http_x_api_key = "secret-key-123"/);
+  assert.match(conf, /\$http_authorization = "Bearer prom-token-456"/);
 });
 
 test("generateNginxConfig leaves gpTcpPort2 unbound in p2p mode so midnight-node can bind it", () => {
@@ -150,4 +187,49 @@ test("generateNginxConfig disables /rpc cleanly in indexer-only mode without ups
 
   assert.match(conf, /local_node_disabled/);
   assert.doesNotMatch(conf, /listen 0\.0\.0\.0:36526;/);
+});
+
+test("formatPrometheusMetrics renders valid Prometheus exposition metrics", () => {
+  const out = formatPrometheusMetrics({
+    healthy: true,
+    uptimeSeconds: 420,
+    indexer: { live: true, ready: false, latestBlock: { height: 1234 } },
+    node: { reachable: false, bestBlockNumber: 0, peers: 0 },
+    resources: { diskUsedBytes: 104857600, diskQuotaBytes: 10737418240, memoryUsedBytes: 536870912 },
+    processes: { nginx: { restartCount: 0 }, midnightIndexer: { restartCount: 1 } },
+  });
+
+  assert.match(out, /midnight_evernode_up 1/);
+  assert.match(out, /midnight_indexer_height 1234/);
+  assert.match(out, /midnight_disk_used_bytes 104857600/);
+  assert.match(out, /midnight_memory_used_bytes 536870912/);
+  assert.match(out, /midnight_process_restarts_total\{process="midnightIndexer"\} 1/);
+});
+
+test("Evernode CLI semver and evrPanel subdomain helpers work accurately", () => {
+  assert.equal(compareSemver("1.0.1", "1.0.0"), 1);
+  assert.equal(compareSemver("1.0.1", "1.0.1"), 0);
+  assert.equal(compareSemver("0.9.9", "1.0.1"), -1);
+
+  const tagged = applyEvrPanelSubdomain("ghcr.io/xrplnick/midnight:indexer-only", "midnight");
+  assert.equal(tagged, "ghcr.io/xrplnick/midnight:indexer-only--subdomain--midnight--proxyssl--false--contract--true");
+  assert.equal(extractSubdomainFromImage(tagged), "midnight");
+  assert.equal(derivePublicSubdomainHost("takeme1.runonevernode.cloud", "midnight"), "midnight.runonevernode.cloud");
+  assert.equal(derivePublicSubdomainHost("54.39.107.167", "midnight"), "");
+});
+
+test("Cloudflare failover worker parses origins, detects retryable statuses, and verifies API keys in constant time", async () => {
+  assert.deepEqual(parseOrigins("https://a.example.com/, https://b.example.com , invalid-url"), [
+    "https://a.example.com",
+    "https://b.example.com",
+  ]);
+  assert.equal(isRetryableStatus(502), true);
+  assert.equal(isRetryableStatus(503), true);
+  assert.equal(isRetryableStatus(200), false);
+  assert.equal(isRetryableStatus(400), false);
+
+  assert.equal(await verifyEdgeApiKey("super-secret", "super-secret"), true);
+  assert.equal(await verifyEdgeApiKey("wrong-secret", "super-secret"), false);
+  assert.equal(await verifyEdgeApiKey("", "super-secret"), false);
+  assert.equal(await verifyEdgeApiKey("", ""), true);
 });

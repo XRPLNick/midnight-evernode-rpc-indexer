@@ -1,23 +1,14 @@
 /**
- * Generates Nginx reverse-proxy configuration dynamically for Evernode's
- * assigned General Purpose TCP ports (gp_tcp_port_1 & gp_tcp_port_2).
+ * Generates hardened production Nginx reverse-proxy configuration dynamically
+ * for Evernode's assigned General Purpose TCP ports (gp_tcp_port_1 & gp_tcp_port_2).
  *
- * Routing layout:
- *   gp_tcp_port_1 (Unified Public Gateway):
- *     - GET  /health               -> Aggregated JSON health (200 healthy, 503 starting/degraded)
- *     - GET  /status               -> Detailed Midnight Node + Indexer telemetry JSON
- *     - GET  /live                 -> Midnight Indexer /live
- *     - GET  /ready                -> Midnight Indexer /ready (200 only when caught up)
- *     - ALL  /api/v4/graphql*      -> Midnight Indexer GraphQL HTTP & WebSocket (127.0.0.1:8088)
- *     - ALL  /api/v3/graphql*      -> Midnight Indexer GraphQL alias (127.0.0.1:8088)
- *     - ALL  /graphql*             -> Convenience alias -> /api/v4/graphql
- *     - ALL  /rpc                  -> Midnight Node JSON-RPC HTTP & WebSocket (127.0.0.1:9944 or upstream)
- *
- *   gp_tcp_port_2:
- *     - When gp_port2_mode === "rpc": Direct Midnight JSON-RPC HTTP/WS proxy on `/`
- *       (useful for wallets/SDKs expecting `ws://<host>:<port>` without a path prefix).
- *     - When gp_port2_mode === "p2p": Left unbound by Nginx so `midnight-node` binds
- *       libp2p directly on `gp_tcp_port_2` for inbound peer connectivity.
+ * Production hardening features:
+ *   - Per-IP request rate limiting (`limit_req_zone`) with clean JSON 429 responses
+ *   - Per-IP concurrent connection caps (`limit_conn_zone`) protecting WS & SQLite pools
+ *   - Security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`)
+ *   - Gzip compression for JSON & GraphQL payloads
+ *   - Prometheus `/metrics` endpoint (with optional Bearer/API-key auth)
+ *   - Full HTTP + WebSocket proxying for both local `midnight-node` and external HTTPS/WSS RPC
  */
 
 function buildUpstreamProxyConfig(upstreamNodeUrl) {
@@ -34,21 +25,32 @@ function buildUpstreamProxyConfig(upstreamNodeUrl) {
   };
 }
 
+function escapeNginxString(val) {
+  return String(val || "").replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
 export function generateNginxConfig({
   gpTcpPort1,
   gpTcpPort2,
   gpPort2Mode = "rpc",
-  internalStatusPort = 18080,
-  internalIndexerPort = 8088,
-  internalRpcPort = 9944,
+  internalStatusPort = 48080,
+  internalIndexerPort = 48088,
+  internalRpcPort = 49944,
   enableNode = true,
   upstreamNodeUrl = "",
   rpcApiKey = "",
+  metricsToken = "",
   corsOrigin = "*",
-  maxBodySize = "2m",
+  maxBodySize = "1m",
+  rateLimitRps = 30,
+  rateLimitBurst = 60,
+  maxConnsPerIp = 40,
 }) {
   const port1 = Number(gpTcpPort1);
   const port2 = Number(gpTcpPort2);
+  const rps = Number(rateLimitRps);
+  const burst = Number(rateLimitBurst);
+  const maxConns = Number(maxConnsPerIp);
 
   if (!Number.isInteger(port1) || port1 < 1 || port1 > 65535) {
     throw new Error(`Invalid gpTcpPort1: ${gpTcpPort1}`);
@@ -63,22 +65,51 @@ export function generateNginxConfig({
   const externalRpc = !enableNode ? buildUpstreamProxyConfig(upstreamNodeUrl) : null;
   const hasRpcUpstream = enableNode || Boolean(externalRpc);
 
-  // Optional API-key enforcement via header `X-API-Key` or query `?api_key=`
-  const escapedKey = rpcApiKey.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-  const authGuardBlock = rpcApiKey
-    ? `
+  const buildAuthGuard = (secret) => {
+    if (!secret) return "";
+    const escaped = escapeNginxString(secret);
+    return `
         set $auth_ok 0;
-        if ($http_x_api_key = "${escapedKey}") { set $auth_ok 1; }
-        if ($arg_api_key = "${escapedKey}") { set $auth_ok 1; }
+        if ($http_x_api_key = "${escaped}") { set $auth_ok 1; }
+        if ($http_authorization = "Bearer ${escaped}") { set $auth_ok 1; }
+        if ($arg_api_key = "${escaped}") { set $auth_ok 1; }
         if ($request_method = OPTIONS) { set $auth_ok 1; }
         if ($auth_ok = 0) {
-            return 401 '{"error":"unauthorized","message":"Valid X-API-Key header or api_key query param required"}';
+            return 401 '{"error":"unauthorized","message":"Valid X-API-Key, Bearer token, or api_key query param required"}';
         }
-`
-    : "";
+`;
+  };
+
+  const authGuardBlock = buildAuthGuard(rpcApiKey);
+  const metricsAuthBlock = buildAuthGuard(metricsToken || rpcApiKey);
+
+  const rateZoneConfig =
+    rps > 0
+      ? `    limit_req_zone $binary_remote_addr zone=midnight_api:10m rate=${Math.max(1, Math.floor(rps))}r/s;\n    limit_req_status 429;`
+      : "";
+  const connZoneConfig =
+    maxConns > 0
+      ? `    limit_conn_zone $binary_remote_addr zone=midnight_conn:10m;\n    limit_conn_status 429;`
+      : "";
+
+  const apiLimitDirectives = [
+    rps > 0 ? `        limit_req zone=midnight_api burst=${Math.max(1, Math.floor(burst))} nodelay;` : "",
+    maxConns > 0 ? `        limit_conn midnight_conn ${Math.max(1, Math.floor(maxConns))};` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const securityHeaders = `
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "no-referrer" always;
+`;
 
   const corsHeaders = `
-        add_header Access-Control-Allow-Origin "${corsOrigin}" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "no-referrer" always;
+        add_header Access-Control-Allow-Origin "${escapeNginxString(corsOrigin)}" always;
         add_header Access-Control-Allow-Methods "GET, POST, OPTIONS" always;
         add_header Access-Control-Allow-Headers "Content-Type, Authorization, X-API-Key" always;
         if ($request_method = OPTIONS) {
@@ -114,11 +145,11 @@ export function generateNginxConfig({
   const rpcLocationBlock = hasRpcUpstream
     ? `
     location = /rpc {
-${authGuardBlock}${corsHeaders}${makeRpcProxy(true)}
+${authGuardBlock}${apiLimitDirectives}${corsHeaders}${makeRpcProxy(true)}
     }
 
     location /rpc/ {
-${authGuardBlock}${corsHeaders}
+${authGuardBlock}${apiLimitDirectives}${corsHeaders}
         rewrite ^/rpc/(.*)$ /$1 break;${makeRpcProxy(false)}
     }
 `
@@ -135,6 +166,12 @@ ${authGuardBlock}${corsHeaders}
 server {
     listen 0.0.0.0:${port2};
     server_name _;
+${securityHeaders}
+    error_page 429 = @rate_limited;
+    location @rate_limited {
+        default_type application/json;
+        return 429 '{"error":"rate_limited","message":"Too many requests or concurrent connections"}';
+    }
 
     location = /health {
         proxy_pass http://supervisor_status/health;
@@ -142,7 +179,7 @@ server {
     }
 
     location / {
-${authGuardBlock}${corsHeaders}${makeRpcProxy(false)}
+${authGuardBlock}${apiLimitDirectives}${corsHeaders}${makeRpcProxy(false)}
     }
 }
 `
@@ -153,12 +190,13 @@ pid /tmp/nginx/nginx.pid;
 error_log /contract/midnight/logs/nginx-error.log warn;
 
 events {
-    worker_connections 1024;
+    worker_connections 2048;
 }
 
 http {
     include /etc/nginx/mime.types;
     default_type application/octet-stream;
+    server_tokens off;
 
     access_log /contract/midnight/logs/nginx-access.log;
     client_body_temp_path /tmp/nginx/body;
@@ -172,6 +210,13 @@ http {
     tcp_nodelay on;
     keepalive_timeout 65;
     client_max_body_size ${maxBodySize};
+
+    gzip on;
+    gzip_min_length 512;
+    gzip_types application/json application/graphql+json text/plain;
+
+${rateZoneConfig}
+${connZoneConfig}
 
     map $http_upgrade $connection_upgrade {
         default upgrade;
@@ -193,6 +238,12 @@ http {
     server {
         listen 0.0.0.0:${port1};
         server_name _;
+${securityHeaders}
+        error_page 429 = @rate_limited;
+        location @rate_limited {
+            default_type application/json;
+            return 429 '{"error":"rate_limited","message":"Too many requests or concurrent connections"}';
+        }
 
         location = / {
             proxy_pass http://supervisor_status/status;
@@ -209,6 +260,12 @@ http {
             proxy_http_version 1.1;
         }
 
+        location = /metrics {
+${metricsAuthBlock}
+            proxy_pass http://supervisor_status/metrics;
+            proxy_http_version 1.1;
+        }
+
         location = /live {
             proxy_pass http://midnight_indexer_api/live;
             proxy_http_version 1.1;
@@ -220,7 +277,7 @@ http {
         }
 
         location /api/ {
-${authGuardBlock}${corsHeaders}
+${authGuardBlock}${apiLimitDirectives}${corsHeaders}
             proxy_pass http://midnight_indexer_api;
             proxy_http_version 1.1;
             proxy_set_header Upgrade $http_upgrade;
@@ -233,7 +290,7 @@ ${authGuardBlock}${corsHeaders}
         }
 
         location = /graphql {
-${authGuardBlock}${corsHeaders}
+${authGuardBlock}${apiLimitDirectives}${corsHeaders}
             proxy_pass http://midnight_indexer_api/api/v4/graphql;
             proxy_http_version 1.1;
             proxy_set_header Upgrade $http_upgrade;
@@ -246,7 +303,7 @@ ${authGuardBlock}${corsHeaders}
         }
 
         location = /graphql/ws {
-${authGuardBlock}${corsHeaders}
+${authGuardBlock}${apiLimitDirectives}${corsHeaders}
             proxy_pass http://midnight_indexer_api/api/v4/graphql/ws;
             proxy_http_version 1.1;
             proxy_set_header Upgrade $http_upgrade;

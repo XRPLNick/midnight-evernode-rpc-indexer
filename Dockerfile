@@ -31,7 +31,7 @@ LABEL org.opencontainers.image.title="midnight-evernode-rpc-indexer" \
       org.opencontainers.image.description="Midnight RPC Archive Node + Standalone Indexer packaged for Evernode Sashimono" \
       org.opencontainers.image.source="https://github.com/XRPLNick/midnight-evernode-rpc-indexer" \
       org.opencontainers.image.licenses="Apache-2.0" \
-      org.opencontainers.image.version="0.1.0" \
+      org.opencontainers.image.version="1.0.0" \
       midnight.node.tag="${MIDNIGHT_NODE_TAG}" \
       midnight.indexer.tag="${MIDNIGHT_INDEXER_TAG}"
 
@@ -51,7 +51,9 @@ RUN apt-get update && \
       nodejs \
       openssl \
       procps \
-      zlib1g && \
+      sqlite3 \
+      zlib1g \
+      zstd && \
     rm -rf /var/lib/apt/lists/* && \
     rm -f /etc/nginx/sites-enabled/default
 
