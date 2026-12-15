@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { generateNginxConfig } from "../container/nginx-conf.mjs";
-import { mergeRuntimeConfig, parseBool, resolveNetworkPreset } from "../container/supervisor.mjs";
+import { mergeRuntimeConfig, parseBool, parseEnvVarsFile, resolveNetworkPreset } from "../container/supervisor.mjs";
 
 test("parseBool handles strings, booleans, and fallbacks", () => {
   assert.equal(parseBool("true", false), true);
@@ -124,6 +124,19 @@ test("generateNginxConfig proxies /rpc and port 2 to external HTTPS/WSS node in 
   assert.match(conf, /proxy_pass https:\/\/rpc\.preview\.midnight\.network\/;/);
   assert.match(conf, /proxy_ssl_server_name on;/);
   assert.match(conf, /proxy_set_header Host rpc\.preview\.midnight\.network;/);
+});
+
+test("parseEnvVarsFile and mergeRuntimeConfig auto-detect Sashimono env.vars GP ports", () => {
+  const sashiVars = parseEnvVarsFile(`
+HOST_DOMAIN_ADDRESS=evernode5.zerp.network
+EXTERNAL_GPTCP1_PORT=30531
+INTERNAL_GPTCP1_PORT=30531
+EXTERNAL_GPTCP2_PORT=30532
+INTERNAL_GPTCP2_PORT=30532
+`);
+  const cfg = mergeRuntimeConfig({ env: {}, hpCfg: {}, controlCfg: {}, sashiVars });
+  assert.equal(cfg.gpTcpPort1, 30531);
+  assert.equal(cfg.gpTcpPort2, 30532);
 });
 
 test("generateNginxConfig disables /rpc cleanly in indexer-only mode without upstream URL", () => {

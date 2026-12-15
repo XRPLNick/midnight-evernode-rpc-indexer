@@ -134,17 +134,6 @@ try {
   console.log(`  GP TCP Port 1 (Gateway)   : ${gpTcpPort1}`);
   console.log(`  GP TCP Port 2 (${gpPort2Mode.toUpperCase()})       : ${gpTcpPort2}`);
 
-  // Optional initial lease extension if user requested > 1 moment
-  let expiryMoment = null;
-  if (initialExtraMoments > 0) {
-    const hostInfo = await tenant.getHostInfo(hostAddress);
-    const amount = Number(hostInfo.leaseAmount) * initialExtraMoments;
-    console.log(`\nExtending initial lease by ${initialExtraMoments} additional moment(s) (${amount} EVR)...`);
-    const ext = await tenant.extendLease(hostAddress, amount, inst.name);
-    expiryMoment = ext.expiryMoment;
-    console.log(`Lease extended. Expiry moment: ${expiryMoment}`);
-  }
-
   const leaseRecord = {
     createdAt: new Date().toISOString(),
     evernodeNetwork,
@@ -164,7 +153,7 @@ try {
       gpTcpPort2,
       gpUdpPort1: Number(inst.gp_udp_port || 0),
     },
-    expiryMoment,
+    expiryMoment: null,
     endpoints: {
       health: `http://${hostAddr}:${gpTcpPort1}/health`,
       status: `http://${hostAddr}:${gpTcpPort1}/status`,
@@ -176,8 +165,25 @@ try {
     },
   };
 
+  // Persist lease + HotPocket owner keypair IMMEDIATELY before extend/configure so nothing can be lost
   saveLeaseState(leaseFile, leaseRecord);
   console.log(`\nSaved lease state (0600) to: ${leaseFile}`);
+
+  // Optional initial lease extension if user requested > 1 moment
+  // Note: TenantClient.extendLease(hostAddress, moments, instanceName) takes MOMENTS (not EVR)!
+  if (initialExtraMoments > 0) {
+    try {
+      const hostInfo = await tenant.getHostInfo(hostAddress);
+      const estEvr = Number((Number(hostInfo.leaseAmount) * initialExtraMoments).toFixed(8));
+      console.log(`\nExtending initial lease by ${initialExtraMoments} additional moment(s) (~${estEvr} EVR)...`);
+      const ext = await tenant.extendLease(hostAddress, initialExtraMoments, inst.name);
+      leaseRecord.expiryMoment = Number(ext.expiryMoment);
+      saveLeaseState(leaseFile, leaseRecord);
+      console.log(`Lease extended. Expiry moment: ${leaseRecord.expiryMoment}`);
+    } catch (err) {
+      console.warn("[WARN] Initial extendLease failed (your 1st moment is still active; use lease-renewer.mjs to extend):", err?.reason || err?.message || err);
+    }
+  }
 
   // Connect over HotPocket WebSocket to push assigned GP ports + off-chain secrets cleanly
   if (gpTcpPort1 > 0) {

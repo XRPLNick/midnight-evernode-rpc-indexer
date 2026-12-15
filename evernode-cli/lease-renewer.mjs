@@ -83,8 +83,8 @@ async function checkAndRenew() {
       return;
     }
 
-    console.log(`  Extending lease for ${lease.instance.name} by ${extendMoments} moment(s) (${totalEvr} EVR)...`);
-    const res = await tenant.extendLease(lease.hostAddress, totalEvr, lease.instance.name);
+    console.log(`  Extending lease for ${lease.instance.name} by ${extendMoments} moment(s) (~${totalEvr} EVR)...`);
+    const res = await tenant.extendLease(lease.hostAddress, extendMoments, lease.instance.name);
     lease.expiryMoment = Number(res.expiryMoment);
     lease.lastRenewedAt = new Date().toISOString();
     saveLeaseState(leaseFile, lease);

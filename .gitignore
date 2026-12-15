@@ -6,3 +6,4 @@ node_modules/
 evernode-cli/node_modules/
 contract/node_modules/
 *.log
+.evernode-mainnet-tenant.json

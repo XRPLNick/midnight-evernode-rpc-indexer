@@ -40,9 +40,10 @@ const STATUS_FILE = path.join(DATA_ROOT, "status.json");
 const NGINX_CONF_PATH = "/tmp/nginx/midnight.conf";
 const HP_CFG_PATH = path.join(CONTRACT_DIR, "cfg", "hp.cfg");
 
-const INTERNAL_STATUS_PORT = 18080;
-const INTERNAL_INDEXER_PORT = 8088;
-const INTERNAL_RPC_PORT = 9944;
+const INTERNAL_STATUS_PORT = 48080;
+const INTERNAL_INDEXER_PORT = 48088;
+const INTERNAL_RPC_PORT = 49944;
+const ENV_VARS_FILE = path.join(CONTRACT_DIR, "env.vars");
 
 const NETWORK_PRESETS = {
   dev: {
@@ -100,7 +101,33 @@ function readJsonSafe(filePath) {
   }
 }
 
-export function mergeRuntimeConfig({ env = process.env, hpCfg = {}, controlCfg = {} }) {
+export function parseEnvVarsFile(content) {
+  const out = {};
+  for (const rawLine of String(content || "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq === -1) continue;
+    const key = line.slice(0, eq).trim();
+    let val = line.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    if (key) out[key] = val;
+  }
+  return out;
+}
+
+function readEnvVarsSafe(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return {};
+    return parseEnvVarsFile(fs.readFileSync(filePath, "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+export function mergeRuntimeConfig({ env = process.env, hpCfg = {}, controlCfg = {}, sashiVars = {} }) {
   const hpEnv = (hpCfg?.contract && typeof hpCfg.contract.environment === "object" && hpCfg.contract.environment) || {};
   const pick = (controlKey, envKey, fallback) => {
     if (controlCfg[controlKey] !== undefined && controlCfg[controlKey] !== null && controlCfg[controlKey] !== "") {
@@ -115,13 +142,17 @@ export function mergeRuntimeConfig({ env = process.env, hpCfg = {}, controlCfg =
     return fallback;
   };
 
+  // Sashimono 1.0.1+ writes /contract/env.vars with INTERNAL_GPTCP1_PORT / EXTERNAL_GPTCP1_PORT
+  const sashiGp1 = Number(sashiVars.INTERNAL_GPTCP1_PORT || sashiVars.EXTERNAL_GPTCP1_PORT || 0);
+  const sashiGp2 = Number(sashiVars.INTERNAL_GPTCP2_PORT || sashiVars.EXTERNAL_GPTCP2_PORT || 0);
+
   const network = String(pick("network", "MIDNIGHT_NETWORK", "dev")).trim().toLowerCase();
   const preset = resolveNetworkPreset(network);
   const enableNode = parseBool(pick("enable_node", "ENABLE_NODE", true), true);
   const enableIndexer = parseBool(pick("enable_indexer", "ENABLE_INDEXER", true), true);
   const enableHpcoreRaw = String(pick("enable_hpcore", "ENABLE_HPCORE", "auto")).trim().toLowerCase();
-  const gpTcpPort1 = Number(pick("gp_tcp_port_1", "GP_TCP_PORT_1", 8088));
-  const gpTcpPort2 = Number(pick("gp_tcp_port_2", "GP_TCP_PORT_2", 9944));
+  const gpTcpPort1 = Number(pick("gp_tcp_port_1", "GP_TCP_PORT_1", sashiGp1 || 8088));
+  const gpTcpPort2 = Number(pick("gp_tcp_port_2", "GP_TCP_PORT_2", sashiGp2 || 9944));
   const gpPort2Mode = String(pick("gp_port2_mode", "GP_PORT2_MODE", "rpc")).trim().toLowerCase();
   const upstreamNodeUrl = String(
     pick("upstream_node_url", "UPSTREAM_NODE_URL", `ws://127.0.0.1:${INTERNAL_RPC_PORT}`)
@@ -493,7 +524,8 @@ async function main() {
   const loadConfig = () => {
     const hpCfg = readJsonSafe(HP_CFG_PATH);
     const controlCfg = readJsonSafe(CONFIG_FILE);
-    const cfg = mergeRuntimeConfig({ env: process.env, hpCfg, controlCfg });
+    const sashiVars = readEnvVarsSafe(ENV_VARS_FILE);
+    const cfg = mergeRuntimeConfig({ env: process.env, hpCfg, controlCfg, sashiVars });
     const secrets = absorbSecrets(cfg);
     return { cfg, secrets, hpCfg };
   };
