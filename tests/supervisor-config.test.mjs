@@ -20,6 +20,7 @@ import {
   applyEvrPanelSubdomain,
   compareSemver,
   derivePublicSubdomainHost,
+  extractOnChainExpiryMap,
   extractSubdomainFromImage,
 } from "../evernode-cli/lib/helpers.mjs";
 
@@ -281,4 +282,42 @@ test("midnightControlContract reads HotPocket [offset,size] inputs via ctx.users
   assert.equal(sent.length, 1);
   assert.equal(sent[0].ok, false);
   assert.equal(sent[0].error, "invalid_service");
+});
+
+test("extractOnChainExpiryMap links evnExtendLease and evnExtendSuccess HookParameters to UInt32BE expiryMoment", () => {
+  const EV_TYPE = "4556520100000000000000000000000000000000000000000000000000000002";
+  const EV_DATA = "4556520100000000000000000000000000000000000000000000000000000003";
+  const txs = [
+    {
+      tx: {
+        TransactionType: "Payment",
+        hash: "2F3E6EC996AD01E971D76FCDFDDF953BE6120F72E9D9E4221BC86CFE3832B7BE",
+        HookParameters: [
+          { HookParameter: { HookParameterName: EV_TYPE, HookParameterValue: "65766E457874656E644C65617365" } },
+          { HookParameter: { HookParameterName: EV_DATA, HookParameterValue: "DC501FFB4A8EF3C40E8D3883D0E7397D1767BF0C035A3E81745814A793D039D6" } },
+        ],
+      },
+    },
+    {
+      tx: {
+        TransactionType: "Payment",
+        hash: "445642A2AF46A764D5018937335C953A01E93D6CAC011CAC0D57D508C75C7B43",
+        HookParameters: [
+          { HookParameter: { HookParameterName: EV_TYPE, HookParameterValue: "65766E457874656E6453756363657373" } },
+          { HookParameter: { HookParameterName: EV_DATA, HookParameterValue: "2F3E6EC996AD01E971D76FCDFDDF953BE6120F72E9D9E4221BC86CFE3832B7BE" } },
+        ],
+        Memos: [
+          {
+            Memo: {
+              MemoType: "65766E457874656E6453756363657373",
+              MemoData: "000066DF",
+            },
+          },
+        ],
+      },
+    },
+  ];
+
+  const map = extractOnChainExpiryMap(txs);
+  assert.equal(map.get("DC501FFB4A8EF3C40E8D3883D0E7397D1767BF0C035A3E81745814A793D039D6"), 26335);
 });

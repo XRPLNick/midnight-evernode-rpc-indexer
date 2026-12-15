@@ -8,6 +8,7 @@ export {
   compareSemver,
   computePerInstanceSpecs,
   derivePublicSubdomainHost,
+  extractOnChainExpiryMap,
   extractSubdomainFromImage,
   parseArgs,
 } from "./helpers.mjs";

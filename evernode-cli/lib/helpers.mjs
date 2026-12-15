@@ -117,3 +117,67 @@ export function computePerInstanceSpecs(host) {
     reputation: Number(host.hostReputation || 0),
   };
 }
+
+const EVN_PARAM_EVENT_TYPE = "4556520100000000000000000000000000000000000000000000000000000002";
+const EVN_PARAM_EVENT_DATA = "4556520100000000000000000000000000000000000000000000000000000003";
+const HEX_EXTEND_LEASE = "65766E457874656E644C65617365";
+const HEX_EXTEND_SUCCESS = "65766E457874656E6453756363657373";
+
+/**
+ * Reconstruct exact on-chain `expiryMoment` per URITokenID from Xahau account_tx history.
+ * Links `evnExtendLease` (txHash -> uriTokenId) with host `evnExtendSuccess` (txHash -> UInt32BE expiryMoment).
+ */
+export function extractOnChainExpiryMap(txEntries) {
+  const extendTxToToken = new Map();
+  const tokenToExpiry = new Map();
+
+  for (const entry of txEntries || []) {
+    const tx = entry?.tx || entry;
+    if (!tx || tx.TransactionType !== "Payment" || !Array.isArray(tx.HookParameters)) continue;
+
+    let evType = "";
+    let evData = "";
+    for (const hp of tx.HookParameters) {
+      const name = String(hp?.HookParameter?.HookParameterName || "").toUpperCase();
+      const val = String(hp?.HookParameter?.HookParameterValue || "").toUpperCase();
+      if (name === EVN_PARAM_EVENT_TYPE) evType = val;
+      if (name === EVN_PARAM_EVENT_DATA) evData = val;
+    }
+
+    if (evType === HEX_EXTEND_LEASE && evData && tx.hash) {
+      extendTxToToken.set(String(tx.hash).toUpperCase(), evData);
+    }
+  }
+
+  for (const entry of txEntries || []) {
+    const tx = entry?.tx || entry;
+    if (!tx || tx.TransactionType !== "Payment" || !Array.isArray(tx.HookParameters)) continue;
+
+    let evType = "";
+    let refTxHash = "";
+    for (const hp of tx.HookParameters) {
+      const name = String(hp?.HookParameter?.HookParameterName || "").toUpperCase();
+      const val = String(hp?.HookParameter?.HookParameterValue || "").toUpperCase();
+      if (name === EVN_PARAM_EVENT_TYPE) evType = val;
+      if (name === EVN_PARAM_EVENT_DATA) refTxHash = val;
+    }
+
+    if (evType !== HEX_EXTEND_SUCCESS || !refTxHash) continue;
+    const uriTokenId = extendTxToToken.get(refTxHash);
+    if (!uriTokenId) continue;
+
+    for (const m of tx.Memos || []) {
+      const mType = String(m?.Memo?.MemoType || "").toUpperCase();
+      const mData = String(m?.Memo?.MemoData || "");
+      if (mType === HEX_EXTEND_SUCCESS && mData.length >= 8) {
+        const expiryMoment = Buffer.from(mData, "hex").readUInt32BE(0);
+        const prev = tokenToExpiry.get(uriTokenId) || 0;
+        if (expiryMoment > prev) {
+          tokenToExpiry.set(uriTokenId, expiryMoment);
+        }
+      }
+    }
+  }
+
+  return tokenToExpiry;
+}

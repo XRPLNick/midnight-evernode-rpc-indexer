@@ -104,7 +104,11 @@ node evernode-cli/deploy-cluster.mjs \
 cd cloudflare-failover-worker && npm install && npx wrangler deploy
 ```
 
-### 5. Install Autonomous Lease Auto-Renewer (`systemd --user`)
+### 5. Autonomous Lease Auto-Renewal (Cloud GitHub Actions or Local systemd)
+**Cloud (Recommended — zero local background processes, runs 24/7 even when your PC is off):**
+Set `EV_TENANT_ADDRESS` and `EV_TENANT_SECRET` in GitHub Repository Secrets. The included `.github/workflows/lease-renewer.yml` runs every 2 hours in stateless `--on-chain` mode, automatically discovering every active Evernode lease on your wallet and reconstructing exact on-chain expiry moments directly from Xahau `HookParameters` (`evnExtendLease` / `evnExtendSuccess`).
+
+**Local (`systemd --user`):**
 ```bash
 # Automatically renews .evernode-lease.json (or pass --cluster-file .evernode-cluster.json):
 ./scripts/install-renewer-service.sh --moments 12 --threshold-moments 3

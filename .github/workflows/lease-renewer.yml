@@ -1,0 +1,72 @@
+name: Cloud Evernode Lease Auto-Renewer
+
+on:
+  schedule:
+    # Run every 2 hours (off-peak minute :17 for prompt GitHub Actions scheduling)
+    - cron: "17 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      moments:
+        description: "Moments (hours) to add when renewing"
+        default: "12"
+      threshold_moments:
+        description: "Renew whenever remaining moments <= this threshold"
+        default: "4"
+      dry_run:
+        description: "Check status and expiry without submitting a renewal transaction"
+        type: boolean
+        default: false
+
+concurrency:
+  group: evernode-lease-renewer
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  renew:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check secrets configured
+        id: check-secrets
+        env:
+          HAS_ADDR: ${{ secrets.EV_TENANT_ADDRESS != '' }}
+          HAS_SECRET: ${{ secrets.EV_TENANT_SECRET != '' }}
+        run: |
+          if [ "$HAS_ADDR" != "true" ] || [ "$HAS_SECRET" != "true" ]; then
+            echo "EV_TENANT_ADDRESS / EV_TENANT_SECRET not configured in repo secrets; skipping."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.check-secrets.outputs.configured == 'true'
+
+      - uses: actions/setup-node@v4
+        if: steps.check-secrets.outputs.configured == 'true'
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: evernode-cli/package-lock.json
+
+      - name: Install Evernode CLI dependencies
+        if: steps.check-secrets.outputs.configured == 'true'
+        working-directory: evernode-cli
+        run: npm ci --omit=dev --no-audit --no-fund
+
+      - name: Check and auto-renew active Evernode leases on-chain
+        if: steps.check-secrets.outputs.configured == 'true'
+        env:
+          EV_TENANT_ADDRESS: ${{ secrets.EV_TENANT_ADDRESS }}
+          EV_TENANT_SECRET: ${{ secrets.EV_TENANT_SECRET }}
+          MOMENTS: ${{ inputs.moments || '12' }}
+          THRESHOLD_MOMENTS: ${{ inputs.threshold_moments || '4' }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          ARGS="--on-chain --evernode-network mainnet --moments ${MOMENTS} --threshold-moments ${THRESHOLD_MOMENTS}"
+          if [ "$DRY_RUN" = "true" ]; then
+            ARGS="${ARGS} --dry-run"
+          fi
+          node evernode-cli/lease-renewer.mjs $ARGS
