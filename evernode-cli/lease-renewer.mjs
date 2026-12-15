@@ -18,6 +18,7 @@ import {
   DEFAULT_CLUSTER_FILE,
   DEFAULT_LEASE_FILE,
   extractOnChainExpiryMap,
+  filterTargetsByHosts,
   initEvernodeNetwork,
   loadClusterState,
   loadLeaseState,
@@ -37,6 +38,7 @@ Mode options:
   --lease-file <path>          Single-instance lease JSON (default: ./.evernode-lease.json)
   --cluster-file <path>        Multi-host cluster JSON (renews ALL replicas)
   --evernode-network <net>     Evernode network for --on-chain mode (default: mainnet)
+  --hosts <rAddr1,rAddr2>      Optional comma-separated host allowlist for --on-chain mode (or EV_RENEW_HOSTS)
 
 Renewal options:
   --wallet-file <path>         Tenant wallet JSON (default: ./.evernode-mainnet-tenant.json if present)
@@ -59,6 +61,7 @@ const useCluster = Boolean(args["cluster-file"]);
 const clusterFile = useCluster ? path.resolve(String(args["cluster-file"])) : DEFAULT_CLUSTER_FILE;
 const leaseFile = path.resolve(String(args["lease-file"] || DEFAULT_LEASE_FILE));
 const evernodeNetworkArg = String(args["evernode-network"] || process.env.EVERNODE_NETWORK || "mainnet").trim();
+const hostsFilter = String(args.hosts || process.env.EV_RENEW_HOSTS || "").trim();
 const extendMoments = Math.max(1, Number(args.moments || 12));
 const thresholdMoments = Math.max(1, Number(args["threshold-moments"] || (onChainMode ? 4 : 3)));
 const intervalSec = Math.max(60, Number(args["interval-sec"] || 900));
@@ -166,7 +169,8 @@ async function discoverOnChainTargets(tenant) {
     });
   }
 
-  return { mode: "on-chain", network: initialNetwork, cluster: null, entries };
+  const filtered = filterTargetsByHosts(entries, hostsFilter);
+  return { mode: "on-chain", network: initialNetwork, cluster: null, entries: filtered };
 }
 
 async function checkAndRenewAll() {

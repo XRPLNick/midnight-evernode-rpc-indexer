@@ -22,6 +22,7 @@ import {
   derivePublicSubdomainHost,
   extractOnChainExpiryMap,
   extractSubdomainFromImage,
+  filterTargetsByHosts,
 } from "../evernode-cli/lib/helpers.mjs";
 
 test("parseBool handles strings, booleans, and fallbacks", () => {
@@ -320,4 +321,15 @@ test("extractOnChainExpiryMap links evnExtendLease and evnExtendSuccess HookPara
 
   const map = extractOnChainExpiryMap(txs);
   assert.equal(map.get("DC501FFB4A8EF3C40E8D3883D0E7397D1767BF0C035A3E81745814A793D039D6"), 26335);
+});
+
+test("filterTargetsByHosts scopes --on-chain renewals to specified Evernode hosts", () => {
+  const entries = [
+    { label: "takeme1.runonevernode.cloud", lease: { hostAddress: "rL4XSvxfcLRtTCEVQAk4Gbs24Lr3mrmuuP" } },
+    { label: "mesh-host-1.example.com", lease: { hostAddress: "rSomeOtherHostAddress1111111111111" } },
+  ];
+  assert.equal(filterTargetsByHosts(entries, "").length, 2);
+  const scoped = filterTargetsByHosts(entries, "rL4XSvxfcLRtTCEVQAk4Gbs24Lr3mrmuuP");
+  assert.equal(scoped.length, 1);
+  assert.equal(scoped[0].label, "takeme1.runonevernode.cloud");
 });

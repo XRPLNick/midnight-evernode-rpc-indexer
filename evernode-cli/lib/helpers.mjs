@@ -181,3 +181,18 @@ export function extractOnChainExpiryMap(txEntries) {
 
   return tokenToExpiry;
 }
+
+/**
+ * Filter lease renewer targets by an optional comma-separated list of Evernode host Xahau addresses.
+ * When `hostsCsv` is empty, all targets are preserved.
+ */
+export function filterTargetsByHosts(entries, hostsCsv) {
+  const allowed = new Set(
+    String(hostsCsv || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+  );
+  if (allowed.size === 0) return Array.isArray(entries) ? entries.slice() : [];
+  return (entries || []).filter((entry) => allowed.has(String(entry?.lease?.hostAddress || "").trim()));
+}

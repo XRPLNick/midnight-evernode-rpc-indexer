@@ -2,16 +2,19 @@ name: Cloud Evernode Lease Auto-Renewer
 
 on:
   schedule:
-    # Run every 2 hours (off-peak minute :17 for prompt GitHub Actions scheduling)
-    - cron: "17 */2 * * *"
+    # Run every 30 minutes (off-peak minutes :23 and :53 for prompt GitHub Actions scheduling)
+    - cron: "23,53 * * * *"
   workflow_dispatch:
     inputs:
       moments:
         description: "Moments (hours) to add when renewing"
-        default: "12"
+        default: "48"
       threshold_moments:
         description: "Renew whenever remaining moments <= this threshold"
-        default: "4"
+        default: "48"
+      hosts:
+        description: "Optional comma-separated host addresses to renew (scopes away temporary leases)"
+        default: "rL4XSvxfcLRtTCEVQAk4Gbs24Lr3mrmuuP"
       dry_run:
         description: "Check status and expiry without submitting a renewal transaction"
         type: boolean
@@ -61,11 +64,15 @@ jobs:
         env:
           EV_TENANT_ADDRESS: ${{ secrets.EV_TENANT_ADDRESS }}
           EV_TENANT_SECRET: ${{ secrets.EV_TENANT_SECRET }}
-          MOMENTS: ${{ inputs.moments || '12' }}
-          THRESHOLD_MOMENTS: ${{ inputs.threshold_moments || '4' }}
+          MOMENTS: ${{ inputs.moments || '48' }}
+          THRESHOLD_MOMENTS: ${{ inputs.threshold_moments || '48' }}
+          HOSTS: ${{ inputs.hosts || 'rL4XSvxfcLRtTCEVQAk4Gbs24Lr3mrmuuP' }}
           DRY_RUN: ${{ inputs.dry_run || false }}
         run: |
           ARGS="--on-chain --evernode-network mainnet --moments ${MOMENTS} --threshold-moments ${THRESHOLD_MOMENTS}"
+          if [ -n "${HOSTS}" ]; then
+            ARGS="${ARGS} --hosts ${HOSTS}"
+          fi
           if [ "$DRY_RUN" = "true" ]; then
             ARGS="${ARGS} --dry-run"
           fi

@@ -10,6 +10,7 @@ export {
   derivePublicSubdomainHost,
   extractOnChainExpiryMap,
   extractSubdomainFromImage,
+  filterTargetsByHosts,
   parseArgs,
 } from "./helpers.mjs";
 
