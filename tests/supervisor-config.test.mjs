@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import test from "node:test";
+const require = createRequire(import.meta.url);
+const { parseContractMessage, redactSecrets } = require("../contract/index.js");
 import {
   isRetryableStatus,
   parseOrigins,
@@ -232,4 +235,21 @@ test("Cloudflare failover worker parses origins, detects retryable statuses, and
   assert.equal(await verifyEdgeApiKey("wrong-secret", "super-secret"), false);
   assert.equal(await verifyEdgeApiKey("", "super-secret"), false);
   assert.equal(await verifyEdgeApiKey("", ""), true);
+});
+
+test("HotPocket contract parses Buffer, Uint8Array, string, and double-encoded JSON inputs and redacts secrets", () => {
+  assert.deepEqual(parseContractMessage(Buffer.from('{"cmd":"logs","service":"midnight-indexer","lines":10}')), {
+    cmd: "logs",
+    service: "midnight-indexer",
+    lines: 10,
+  });
+  assert.deepEqual(parseContractMessage(new TextEncoder().encode('{"cmd":"snapshot"}')), { cmd: "snapshot" });
+  assert.deepEqual(parseContractMessage(JSON.stringify('{"cmd":"restart","target":"proxy"}')), {
+    cmd: "restart",
+    target: "proxy",
+  });
+  assert.equal(
+    redactSecrets("connecting to postgresql://admin:topsecret@db.internal:5432/cexplorer Authorization: Bearer abc.123"),
+    "connecting to postgresql://admin:***@db.internal:5432/cexplorer Authorization: Bearer ***"
+  );
 });

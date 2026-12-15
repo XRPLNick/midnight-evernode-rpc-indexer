@@ -11,7 +11,6 @@
 
 const fs = require("fs");
 const path = require("path");
-const HotPocket = require("hotpocket-nodejs-contract");
 
 const DATA_ROOT = "/contract/midnight";
 const CONTROL_DIR = path.join(DATA_ROOT, "control");
@@ -56,7 +55,14 @@ const SECRET_KEYS = new Set([
   "metrics_token",
 ]);
 
-const ALLOWED_LOG_SERVICES = new Set(["midnight-indexer", "midnight-node", "nginx", "nginx-error", "hpcore"]);
+const ALLOWED_LOG_SERVICES = new Set([
+  "midnight-indexer",
+  "midnight-node",
+  "nginx",
+  "nginx-error",
+  "nginx-access",
+  "hpcore",
+]);
 
 function getOwnerPubkey() {
   if (process.env.OWNER_PUBKEY) {
@@ -114,6 +120,16 @@ function tailLogFile(service, maxLines = 40) {
     .slice(-safeLines);
 }
 
+function parseContractMessage(msg) {
+  const raw = Buffer.isBuffer(msg) || msg instanceof Uint8Array ? Buffer.from(msg).toString("utf8") : msg;
+  let parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+  if (typeof parsed === "string") parsed = JSON.parse(parsed);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("invalid_payload");
+  }
+  return parsed;
+}
+
 const midnightControlContract = async (ctx) => {
   const ownerPubkey = getOwnerPubkey();
 
@@ -124,7 +140,7 @@ const midnightControlContract = async (ctx) => {
     for (const msg of user.inputs) {
       let req;
       try {
-        req = typeof msg === "string" ? JSON.parse(msg) : msg;
+        req = parseContractMessage(msg);
       } catch {
         await user.send({ ok: false, error: "invalid_json" });
         continue;
@@ -248,5 +264,10 @@ const midnightControlContract = async (ctx) => {
   }
 };
 
-const hpc = new HotPocket.Contract();
-hpc.init(midnightControlContract);
+if (require.main === module) {
+  const HotPocket = require("hotpocket-nodejs-contract");
+  const hpc = new HotPocket.Contract();
+  hpc.init(midnightControlContract);
+}
+
+module.exports = { parseContractMessage, redactSecrets };
